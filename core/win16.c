@@ -196,6 +196,38 @@ static int api_Ellipse(Hlew *h, uint16_t *args) {
     RETW(1);
     return 1;
 }
+/* RoundRect(hdc, l, t, r, b, w, h): a rectangle with elliptical corners.
+ * Reversi draws its discs with this call, so it must fill and outline. */
+static int api_RoundRect(Hlew *h, uint16_t *args) {
+    Dc *dc = ui_dc(h, (uint16_t)args[0]);
+    int l = SP(1), t = SP(2), r = SP(3), b = SP(4);
+    int rw = SP(5) / 2, rh = SP(6) / 2;
+    int y;
+
+    if (!dc) { RETW(0); return 1; }
+    if (r <= l || b <= t) { RETW(1); return 1; }
+    if (rw < 0) rw = 0;
+    if (rh < 0) rh = 0;
+    if (rw > (r - l) / 2) rw = (r - l) / 2;
+    if (rh > (b - t) / 2) rh = (b - t) / 2;
+    for (y = t; y < b; y++) {
+        int inset = 0;
+        if (rh > 0 && (y < t + rh || y >= b - rh)) {
+            int dy = (y < t + rh) ? (t + rh - 1 - y) : (y - (b - rh));
+            while (inset < rw &&
+                   (long)(rw - inset) * (rw - inset) * rh * rh +
+                   (long)dy * dy * rw * rw > (long)rw * rw * rh * rh)
+                inset++;
+        }
+        gdi_fill(h, dc, l + inset, y, r - inset, y + 1, dc->brush_color);
+        gdi_fill(h, dc, l + inset, y, l + inset + 1, y + 1, dc->pen_color);
+        gdi_fill(h, dc, r - inset - 1, y, r - inset, y + 1, dc->pen_color);
+    }
+    gdi_fill(h, dc, l + rw, t, r - rw, t + 1, dc->pen_color);
+    gdi_fill(h, dc, l + rw, b - 1, r - rw, b, dc->pen_color);
+    RETW(1);
+    return 1;
+}
 static int api_PatBlt(Hlew *h, uint16_t *args) {
     Dc *dc = ui_dc(h, (uint16_t)args[0]);
     int x = SP(1), y = SP(2), w = SP(3), hh = SP(4);
@@ -241,6 +273,20 @@ static int api_TextOut(Hlew *h, uint16_t *args) {
     RETW(1);
     return 1;
 }
+/* Stock objects keep their own colours. A program can create a brush and
+ * select a stock brush of the same small index later; sharing one colour
+ * table made the created brush take the stock colour (Reversi drew black
+ * and white discs after it selected LTGRAY and DKGRAY). */
+static uint32_t stock_brush_color(int idx)
+{
+    static const uint32_t brushes[6] = {0xFFFFFF, 0xC0C0C0, 0x808080, 0x404040, 0x000000, 0xFFFFFF};
+    return idx >= 0 && idx < 6 ? brushes[idx] : 0xFFFFFFu;
+}
+static uint32_t stock_pen_color(int idx)
+{
+    static const uint32_t pens[3] = {0xFFFFFF, 0x000000, 0x000000};
+    return idx >= 0 && idx < 3 ? pens[idx] : 0x000000u;
+}
 static int api_SelectObject(Hlew *h, uint16_t *args) {
     Dc *dc = ui_dc(h, (uint16_t)args[0]);
     uint16_t obj = (uint16_t)args[1];
@@ -249,12 +295,12 @@ static int api_SelectObject(Hlew *h, uint16_t *args) {
         if (obj >= 0x3000 && obj < 0x3008) {
             old = dc->brush;
             dc->brush = obj;
-            dc->brush_color = h->brush_color[obj - 0x3000];
+            dc->brush_color = stock_brush_color(obj - 0x3000);
             dc->pat = 0;
         } else if (obj >= 0x3100 && obj < 0x3104) {
             old = dc->pen;
             dc->pen = obj;
-            dc->pen_color = h->pen_color[obj - 0x3100];
+            dc->pen_color = stock_pen_color(obj - 0x3100);
         } else if (obj >= 0x3200 && obj < 0x3208) {
             old = dc->font;
             dc->font = obj;
@@ -271,7 +317,9 @@ static int api_SelectObject(Hlew *h, uint16_t *args) {
             dc->brush_color = h->brush_color[obj & 0x0F];
             dc->pat = h->brush_pat[obj & 0x0F];
         } else if (obj >= 0x4000 && obj < 0x4010) {
-            old = dc->brush;
+            old = dc->pen;
+            dc->pen = obj;
+            dc->pen_color = h->pen_color[obj - 0x4000];
         } else if (obj >= 0x6000 && obj < 0x6040) {
             old = dc->bmp ? (uint16_t)(0x6000 + dc->bmp - 1) : 0;
             dc->bmp = (obj - 0x6000) + 1;
@@ -496,18 +544,11 @@ static int api_GetStockObject(Hlew *h, uint16_t *args) {
     int idx = W(0);
     win16_log(h, "GetStockObject idx=%d -> %04x", idx, (uint16_t)(0x3000 + idx));
     if (idx >= 0 && idx < 6) {
-        static const uint32_t brushes[6] = {0xFFFFFF, 0xC0C0C0, 0x808080, 0x404040, 0x000000, 0xFFFFFF};
-        h->brush_color[idx] = brushes[idx];
-        h->brush_used[idx] = 1;
+        h->brush_used[idx] = 1;   /* keep created brushes off these handles */
         RETW((uint16_t)(0x3000 + idx));
         return 1;
     }
-    if (idx >= 6 && idx <= 8) {
-        static const uint32_t pens[3] = {0xFFFFFF, 0x000000, 0x000000};
-        h->pen_color[idx - 6] = pens[idx - 6];
-        RETW((uint16_t)(0x3100 + (idx - 6)));
-        return 1;
-    }
+    if (idx >= 6 && idx <= 8) { RETW((uint16_t)(0x3100 + (idx - 6))); return 1; }
     if (idx >= 10 && idx <= 13) { RETW((uint16_t)(0x3200 + (idx - 10))); return 1; }
     RETW((uint16_t)(0x3000));
     return 1;
@@ -625,7 +666,6 @@ static int api_CreateCompatibleBitmap(Hlew *h, uint16_t *args) {
     return 1;
 }
 static int api_GetNearestColor(Hlew *h, uint16_t *args) {
-    (void)h;
     RETL(DW(1) & 0xFFFFFFu);
     return 1;
 }
@@ -1876,6 +1916,7 @@ static const WinApi win16_api[] = {
     {"LineTo", 6, api_LineTo},
     {"Ellipse", 10, api_Ellipse},
     {"Rectangle", 10, api_Rectangle},
+    {"RoundRect", 14, api_RoundRect},
     {"PatBlt", 14, api_PatBlt},
     {"TextOut", 12, api_TextOut},
     {"SelectObject", 4, api_SelectObject},
