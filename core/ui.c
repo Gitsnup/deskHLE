@@ -671,14 +671,16 @@ static void draw_caption(Hlew *h, Hwnd *w, int active) {
     int tw, tx, ty;
 
     draw_frame(h, w);
-    fill(h, x + FRAME_W, y + FRAME_W, x + cx - FRAME_W, y + FRAME_W + CAPTION_H - 4, bar);
+    /* The caption band fills CAPTION_H. It was 4 pixels short, and the menu
+     * bar starts at the band's end, so the desktop showed through the gap. */
+    fill(h, x + FRAME_W, y + FRAME_W, x + cx - FRAME_W, y + FRAME_W + CAPTION_H, bar);
     /* system menu box */
-    fill(h, x + FRAME_W + 1, y + FRAME_W + 1, x + FRAME_W + 15, y + FRAME_W + CAPTION_H - 5, COL_FRAME);
+    fill(h, x + FRAME_W + 1, y + FRAME_W + 2, x + FRAME_W + 15, y + FRAME_W + CAPTION_H - 4, COL_FRAME);
     hline(h, x + FRAME_W + 4, x + FRAME_W + 11, y + FRAME_W + 7, 0x000000u);
     tw = text_w(t, 1);
     tx = x + (cx - tw) / 2;
     if (tx < x + FRAME_W + 18) tx = x + FRAME_W + 18;
-    ty = y + FRAME_W + 1;
+    ty = y + FRAME_W + 2;
     text_raw(h, tx, ty, t, COL_TITLE_TX, 1);
 }
 

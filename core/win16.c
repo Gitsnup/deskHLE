@@ -1324,6 +1324,12 @@ static int api_SetClassWord(Hlew *h, uint16_t *args) {
 }
 static int api_GetTickCount(Hlew *h, uint16_t *args) {
     (void)args;
+    /* Programs wait for an animation by calling GetTickCount in a loop. Our
+     * clock only moved between frames, so such a loop inside one window
+     * procedure never saw time pass and the handler never returned (Reversi
+     * stopped after the human's move with its "thinking" flag left on).
+     * Each poll means some real time has gone by. */
+    h->clock_ms++;
     RETL(h->clock_ms);
     return 1;
 }
