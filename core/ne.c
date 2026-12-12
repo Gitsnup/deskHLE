@@ -229,6 +229,8 @@ int ne_load(Hlew *h, const uint8_t *image, size_t size) {
     h->m.autodata_seg = autodata;
 
     /* ---- segments ---- */
+    {
+    uint16_t next_base = SEG_GUEST_BASE;
     for (i = 0; i < segcount; i++) {
         size_t se = (size_t)ne + segtab + (size_t)i * 8;
         uint16_t off, len, flags, minalloc;
@@ -243,13 +245,15 @@ int ne_load(Hlew *h, const uint8_t *image, size_t size) {
         minalloc = rd16(image + se + 6);
 
         fileoff = (size_t)((uint32_t)off << sectorshift);
-        s->base = (uint16_t)(SEG_GUEST_BASE + i * 0x1000);
         s->len = len ? len : 0xFFFFu;
         s->flags = flags;
         s->is_code = (flags & 1) ? 0 : 1;
         if (i + 1 == autodata) {
             /* DGROUP: data + local heap + stack live in one 64 KiB segment. */
             alloclen = (int)len + heap + stack + 0x100;
+        } else if (s->is_code) {
+            /* Code is read-only: its minimum allocation is not needed. */
+            alloclen = (int)(len ? len : 0xFFFFu);
         } else {
             alloclen = (int)(len ? len : 0xFFFFu);
             if (minalloc > alloclen) alloclen = minalloc;
@@ -257,6 +261,8 @@ int ne_load(Hlew *h, const uint8_t *image, size_t size) {
         if (alloclen > 0xFFF0) alloclen = 0xFFF0;
         if (alloclen < 0x10) alloclen = 0x10;
         s->alloc = (uint16_t)alloclen;
+        s->base = next_base;
+        next_base = (uint16_t)(next_base + (alloclen + 15) / 16 + 1);
 
         if (s->is_code) {
             snprintf(s->name, sizeof(s->name), "CODE%d", i + 1);
@@ -271,6 +277,15 @@ int ne_load(Hlew *h, const uint8_t *image, size_t size) {
         } else {
             memcpy(gptr(h, s->base, 0), image + fileoff, s->len);
         }
+    }
+    h->m.heap_start = next_base;
+    if (h->trace) {
+        fprintf(stderr, "segments: heap_start=%04x\n", h->m.heap_start);
+        for (i = 0; i < segcount; i++)
+            fprintf(stderr, "  seg %d %s base=%04x len=%04x alloc=%04x flags=%04x\n",
+                    i + 1, h->m.seg[i].name, h->m.seg[i].base, h->m.seg[i].len,
+                    h->m.seg[i].alloc, h->m.seg[i].flags);
+    }
     }
 
     /* ---- module name ---- */
@@ -386,26 +401,27 @@ int ne_load(Hlew *h, const uint8_t *image, size_t size) {
             m2 = rd16(image + p + 6);
             p += 8;
 
-            if (m1 == 0xFF) {
-                /* OS fixup: a pointer to one of the module's own exported
-                 * entries (m2 is the export ordinal). */
-                if (m2 >= 1 && m2 <= (uint16_t)nentries) {
-                    int sn = ent[m2 - 1].segno;
-                    uint16_t off2 = ent[m2 - 1].off;
-                    uint16_t tbase = (sn >= 1 && sn <= segcount) ? h->m.seg[sn - 1].base
-                                                               : h->m.seg[0].base;
-                    if (type == 2) patch_chain(h, s, type, addr, off2, tbase);
-                    else patch_chain(h, s, type, addr, off2, tbase);
-                }
-                continue;
-            }
+            /* Target type 3 is an OS fixup: the floating-point emulator
+             * patches its own code there. It is not an import, and its
+             * additive sites hold a value, not a chain. */
+            if ((rflags & 0x03) == 3) continue;
 
-            if (m1 == 0) {
-                /* Internal reference: m2 is the target segment number. */
-                uint16_t tbase;
-                if (m2 < 1 || m2 > (uint16_t)segcount) continue;
-                tbase = h->m.seg[m2 - 1].base;
-                patch_chain(h, s, type, addr, 0, tbase);
+            if ((rflags & 0x03) == 0) {
+                /* Internal reference: m1 is the target segment number, or
+                 * 0xFF for a movable segment with m2 as the entry ordinal. */
+                uint16_t tbase, toff;
+                int sn;
+                if (m1 == 0xFF) {
+                    if (m2 < 1 || m2 > (uint16_t)nentries) continue;
+                    sn = ent[m2 - 1].segno;
+                    toff = ent[m2 - 1].off;
+                } else {
+                    sn = m1 & 0xFF;
+                    toff = m2;
+                }
+                if (sn < 1 || sn > segcount) continue;
+                tbase = h->m.seg[sn - 1].base;
+                patch_chain(h, s, type, addr, toff, tbase);
                 continue;
             }
 
@@ -418,7 +434,7 @@ int ne_load(Hlew *h, const uint8_t *image, size_t size) {
                 int ordinal = (int)m2;
 
                 if (idx >= 190) continue;
-                if (rflags & 0x04) {
+                if ((rflags & 0x03) == 2) {
                     size_t no = (size_t)ne + impnames + m2;
                     char full[64];
                     size_t l;
@@ -434,7 +450,7 @@ int ne_load(Hlew *h, const uint8_t *image, size_t size) {
                     memcpy(h->m.import_name[idx], full, l);
                     h->m.import_name[idx][l] = 0;
                     h->m.import_ord[idx] = -1;
-                    h->m.import[idx] = NULL;
+                    h->m.import[idx] = win16_lookup_name(modname, nm);
                 } else {
                     char full[48];
                     size_t l;

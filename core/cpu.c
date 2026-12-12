@@ -10,6 +10,7 @@
  */
 #include "hlew_int.h"
 #include <stdlib.h>
+#include <math.h>
 
 /* ------------------------------------------------------------------ memory */
 
@@ -366,12 +367,64 @@ static void dos_int21(Hlew *h) {
         h->cx = 0x0C00; h->dx = 0; break;
     case 0x2A: /* date */
         h->cx = 1990; h->dx = 0x0501; break;
-    case 0x3D: /* open: fail */
-        h->ax = 2; h->cf = 1; break;
-    case 0x3F: /* read: fail */
-        h->ax = 6; h->cf = 1; break;
-    case 0x40: /* write */
-        h->ax = cx; h->cf = 0; break;
+    case 0x3D: { /* open existing */
+        char path[256];
+        int mode = ax & 3;
+        int fd;
+        mem_cstr(h, h->ds, dx, path, sizeof(path));
+        /* DOS open never truncates, so modes 1 and 2 both read/write. */
+        fd = fileio_open(h, path, mode == 0 ? 0 : 2);
+        if (fd < 0) { h->ax = 2; h->cf = 1; }
+        else { h->ax = (uint16_t)fd; h->cf = 0; }
+        break;
+    }
+    case 0x3C: { /* create */
+        char path[256];
+        int fd;
+        mem_cstr(h, h->ds, dx, path, sizeof(path));
+        fd = fileio_open(h, path, 1);
+        if (fd < 0) { h->ax = 3; h->cf = 1; }
+        else { h->ax = (uint16_t)fd; h->cf = 0; }
+        break;
+    }
+    case 0x3E: /* close */
+        if (fileio_close(h, bx) < 0) { h->ax = 6; h->cf = 1; }
+        else { h->ax = 0; h->cf = 0; }
+        break;
+    case 0x3F: { /* read */
+        char *buf = (char *)malloc(cx ? cx : 1);
+        int n = buf ? fileio_read(h, bx, buf, cx) : -1;
+        if (n < 0) { h->ax = 5; h->cf = 1; }
+        else { mem_copyin(h, h->ds, dx, buf, n); h->ax = (uint16_t)n; h->cf = 0; }
+        free(buf);
+        break;
+    }
+    case 0x40: { /* write */
+        char *buf = (char *)malloc(cx ? cx : 1);
+        int n = -1;
+        if (buf) {
+            mem_copyout(h, h->ds, dx, buf, cx);
+            n = fileio_write(h, bx, buf, cx);
+        }
+        if (n < 0) { h->ax = 5; h->cf = 1; }
+        else { h->ax = (uint16_t)n; h->cf = 0; }
+        free(buf);
+        break;
+    }
+    case 0x42: { /* seek */
+        long off = (long)(int32_t)(((uint32_t)cx << 16) | dx);
+        long r = fileio_seek(h, bx, off, ax & 3);
+        if (r < 0) { h->ax = 1; h->cf = 1; }
+        else { h->ax = (uint16_t)(r & 0xFFFF); h->dx = (uint16_t)((r >> 16) & 0xFFFF); h->cf = 0; }
+        break;
+    }
+    case 0x41: { /* delete */
+        char path[256];
+        mem_cstr(h, h->ds, dx, path, sizeof(path));
+        if (fileio_delete(h, path) < 0) { h->ax = 2; h->cf = 1; }
+        else { h->ax = 0; h->cf = 0; }
+        break;
+    }
     case 0x44: /* ioctl */
         h->dx = 0x0081; h->cf = 0; break;
     case 0x48: /* alloc: fail */
@@ -429,6 +482,301 @@ static void load_flags(Hlew *h, uint16_t fl) {
     h->cf = fl & 1; h->pf = (fl >> 2) & 1; h->af = (fl >> 4) & 1;
     h->zf = (fl >> 6) & 1; h->sf = (fl >> 7) & 1; h->tf = (fl >> 8) & 1;
     h->if_ = (fl >> 9) & 1; h->df = (fl >> 10) & 1; h->of = (fl >> 11) & 1;
+}
+
+/* ------------------------------------------------------------------- x87 */
+
+/* The stack is a ring of eight doubles. The tag word is not tracked: the
+ * game only uses the value stack, and an empty slot reads as zero. */
+static double *fpu_st(Hlew *h, int i) { return &h->fpu_st[(h->fpu_top + i) & 7]; }
+static double fpu_get(Hlew *h, int i) { return *fpu_st(h, i); }
+static void fpu_set(Hlew *h, int i, double v) { *fpu_st(h, i) = v; }
+static void fpu_push(Hlew *h, double v) { h->fpu_top = (h->fpu_top - 1) & 7; h->fpu_st[h->fpu_top] = v; }
+static double fpu_pop(Hlew *h) { double v = h->fpu_st[h->fpu_top]; h->fpu_top = (h->fpu_top + 1) & 7; return v; }
+
+static void fpu_cmp(Hlew *h, double a, double b) {
+    uint16_t s = (uint16_t)(h->fpu_status & ~0x4500);
+    if (isnan(a) || isnan(b)) s |= 0x4500;
+    else if (a < b) s |= 0x0100;
+    else if (a == b) s |= 0x4000;
+    h->fpu_status = s;
+}
+static void fpu_cmpi(Hlew *h, double a, double b) {
+    h->zf = (a == b);
+    h->pf = (isnan(a) || isnan(b));
+    h->cf = (a < b);
+    h->of = h->sf = h->af = 0;
+}
+static double rd_m32(Hlew *h, ModRM *m) {
+    uint32_t u = mem_r32(h, m->seg, m->addr);
+    float f;
+    memcpy(&f, &u, 4);
+    return (double)f;
+}
+static double rd_m64(Hlew *h, ModRM *m) {
+    uint64_t u = (uint64_t)mem_r32(h, m->seg, m->addr) |
+                 ((uint64_t)mem_r32(h, m->seg, (uint16_t)(m->addr + 4)) << 32);
+    double d;
+    memcpy(&d, &u, 8);
+    return d;
+}
+static int32_t rd_i32(Hlew *h, ModRM *m) { return (int32_t)mem_r32(h, m->seg, m->addr); }
+static int16_t rd_i16(Hlew *h, ModRM *m) { return (int16_t)mem_r16(h, m->seg, m->addr); }
+static int64_t rd_i64(Hlew *h, ModRM *m) {
+    uint64_t lo = mem_r32(h, m->seg, m->addr);
+    uint64_t hi = mem_r32(h, m->seg, (uint16_t)(m->addr + 4));
+    return (int64_t)(lo | (hi << 32));
+}
+static void wr_m32(Hlew *h, ModRM *m, double v) {
+    float f = (float)v;
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    mem_w32(h, m->seg, m->addr, u);
+}
+static void wr_m64(Hlew *h, ModRM *m, double v) {
+    uint64_t u;
+    memcpy(&u, &v, 8);
+    mem_w32(h, m->seg, m->addr, (uint32_t)u);
+    mem_w32(h, m->seg, (uint16_t)(m->addr + 4), (uint32_t)(u >> 32));
+}
+static int32_t fpu_round(double v) { return (int32_t)(v >= 0 ? v + 0.5 : v - 0.5); }
+
+static int x87_exec(Hlew *h, int op) {
+    ModRM m = decode_modrm(h);
+    int reg = m.reg;
+    int i = m.rm;
+    double a, b;
+
+    switch (op) {
+    case 0xD8:
+        if (m.mod != 3) {
+            b = rd_m32(h, &m);
+            switch (reg) {
+            case 0: fpu_set(h, 0, fpu_get(h, 0) + b); break;
+            case 1: fpu_set(h, 0, fpu_get(h, 0) * b); break;
+            case 2: fpu_cmp(h, fpu_get(h, 0), b); break;
+            case 3: fpu_cmp(h, fpu_get(h, 0), b); fpu_pop(h); break;
+            case 4: fpu_set(h, 0, fpu_get(h, 0) - b); break;
+            case 5: fpu_set(h, 0, b - fpu_get(h, 0)); break;
+            case 6: fpu_set(h, 0, fpu_get(h, 0) / b); break;
+            default: fpu_set(h, 0, b / fpu_get(h, 0)); break;
+            }
+        } else {
+            b = fpu_get(h, i);
+            switch (reg) {
+            case 0: fpu_set(h, 0, fpu_get(h, 0) + b); break;
+            case 1: fpu_set(h, 0, fpu_get(h, 0) * b); break;
+            case 2: fpu_cmp(h, fpu_get(h, 0), b); break;
+            case 3: fpu_cmp(h, fpu_get(h, 0), b); fpu_pop(h); break;
+            case 4: fpu_set(h, 0, fpu_get(h, 0) - b); break;
+            case 5: fpu_set(h, 0, b - fpu_get(h, 0)); break;
+            case 6: fpu_set(h, 0, fpu_get(h, 0) / b); break;
+            default: fpu_set(h, 0, b / fpu_get(h, 0)); break;
+            }
+        }
+        return 0;
+    case 0xD9:
+        if (m.mod != 3) {
+            switch (reg) {
+            case 0: fpu_push(h, rd_m32(h, &m)); break;
+            case 2: wr_m32(h, &m, fpu_get(h, 0)); break;
+            case 3: wr_m32(h, &m, fpu_get(h, 0)); fpu_pop(h); break;
+            case 5: h->fpu_ctrl = mem_r16(h, m.seg, m.addr); break;
+            case 7: mem_w16(h, m.seg, m.addr, h->fpu_ctrl); break;
+            default: break;
+            }
+        } else {
+            switch (reg) {
+            case 0: fpu_push(h, fpu_get(h, i)); break;
+            case 1: a = fpu_get(h, 0); fpu_set(h, 0, fpu_get(h, i)); fpu_set(h, i, a); break;
+            case 2: break;
+            case 4:
+                switch (i) {
+                case 0: fpu_set(h, 0, -fpu_get(h, 0)); break;
+                case 1: fpu_set(h, 0, fabs(fpu_get(h, 0))); break;
+                case 4: fpu_cmp(h, fpu_get(h, 0), 0.0); break;
+                default: break;
+                }
+                break;
+            case 5:
+                switch (i) {
+                case 0: fpu_push(h, 1.0); break;
+                case 1: fpu_push(h, 3.321928094887362); break;
+                case 2: fpu_push(h, 1.4426950408889634); break;
+                case 3: fpu_push(h, 3.141592653589793); break;
+                case 4: fpu_push(h, 0.3010299956639812); break;
+                case 5: fpu_push(h, 0.6931471805599453); break;
+                case 6: fpu_push(h, 0.0); break;
+                default: break;
+                }
+                break;
+            case 6:
+                switch (i) {
+                case 0: fpu_set(h, 0, pow(2.0, fpu_get(h, 0)) - 1.0); break;
+                case 1: b = fpu_pop(h); fpu_set(h, 0, fpu_get(h, 0) * log(b) / log(2.0)); break;
+                case 2: a = fpu_get(h, 0); fpu_set(h, 0, tan(a)); fpu_push(h, 1.0); break;
+                case 3: b = fpu_pop(h); fpu_set(h, 0, atan2(fpu_get(h, 0), b)); break;
+                case 6: h->fpu_top = (h->fpu_top + 1) & 7; break;
+                case 7: h->fpu_top = (h->fpu_top - 1) & 7; break;
+                default: break;
+                }
+                break;
+            case 7:
+                switch (i) {
+                case 1:
+                    /* FYL2XP1: st1 * log2(st0 + 1), then pop */
+                    a = fpu_pop(h);
+                    fpu_set(h, 0, fpu_get(h, 0) * log(a + 1.0) / log(2.0));
+                    break;
+                case 2: fpu_set(h, 0, sqrt(fpu_get(h, 0))); break;
+                case 3: a = fpu_get(h, 0); fpu_set(h, 0, sin(a)); fpu_push(h, cos(a)); break;
+                case 4: fpu_set(h, 0, floor(fpu_get(h, 0) + 0.5)); break;
+                case 5: b = fpu_pop(h); fpu_set(h, 0, ldexp(fpu_get(h, 0), (int)b)); break;
+                case 6: fpu_set(h, 0, sin(fpu_get(h, 0))); break;
+                case 7: fpu_set(h, 0, cos(fpu_get(h, 0))); break;
+                default: break;
+                }
+                break;
+            }
+        }
+        return 0;
+    case 0xDA:
+        if (m.mod != 3) {
+            b = (double)rd_i32(h, &m);
+            switch (reg) {
+            case 0: fpu_set(h, 0, fpu_get(h, 0) + b); break;
+            case 1: fpu_set(h, 0, fpu_get(h, 0) * b); break;
+            case 2: fpu_cmp(h, fpu_get(h, 0), b); break;
+            case 3: fpu_cmp(h, fpu_get(h, 0), b); fpu_pop(h); break;
+            case 4: fpu_set(h, 0, fpu_get(h, 0) - b); break;
+            case 5: fpu_set(h, 0, b - fpu_get(h, 0)); break;
+            case 6: fpu_set(h, 0, fpu_get(h, 0) / b); break;
+            default: fpu_set(h, 0, b / fpu_get(h, 0)); break;
+            }
+        }
+        return 0;
+    case 0xDB:
+        if (m.mod != 3) {
+            switch (reg) {
+            case 0: fpu_push(h, (double)rd_i32(h, &m)); break;
+            case 2: wr_m32(h, &m, (double)fpu_round(fpu_get(h, 0))); break;
+            case 3: wr_m32(h, &m, (double)fpu_round(fpu_get(h, 0))); fpu_pop(h); break;
+            default: break;
+            }
+        } else {
+            switch (reg) {
+            case 4:
+                if (i == 2) h->fpu_status = 0;
+                else if (i == 3) { h->fpu_top = 0; h->fpu_ctrl = 0x037F; h->fpu_status = 0; }
+                break;
+            /* FCOMI and FUCOMI set the flags but do not pop */
+            case 5: fpu_cmpi(h, fpu_get(h, 0), fpu_get(h, i)); break;
+            case 6: fpu_cmpi(h, fpu_get(h, 0), fpu_get(h, i)); break;
+            default: break;
+            }
+        }
+        return 0;
+    case 0xDC:
+        if (m.mod != 3) {
+            b = rd_m64(h, &m);
+            switch (reg) {
+            case 0: fpu_set(h, 0, fpu_get(h, 0) + b); break;
+            case 1: fpu_set(h, 0, fpu_get(h, 0) * b); break;
+            case 2: fpu_cmp(h, fpu_get(h, 0), b); break;
+            case 3: fpu_cmp(h, fpu_get(h, 0), b); fpu_pop(h); break;
+            case 4: fpu_set(h, 0, fpu_get(h, 0) - b); break;
+            case 5: fpu_set(h, 0, b - fpu_get(h, 0)); break;
+            case 6: fpu_set(h, 0, fpu_get(h, 0) / b); break;
+            default: fpu_set(h, 0, b / fpu_get(h, 0)); break;
+            }
+        } else {
+            b = fpu_get(h, 0);
+            switch (reg) {
+            case 0: fpu_set(h, i, fpu_get(h, i) + b); break;
+            case 1: fpu_set(h, i, fpu_get(h, i) * b); break;
+            case 2: fpu_cmp(h, fpu_get(h, 0), fpu_get(h, i)); break;
+            case 3: fpu_cmp(h, fpu_get(h, 0), fpu_get(h, i)); fpu_pop(h); break;
+            case 4: fpu_set(h, i, b - fpu_get(h, i)); break;
+            case 5: fpu_set(h, i, fpu_get(h, i) - b); break;
+            case 6: fpu_set(h, i, b / fpu_get(h, i)); break;
+            case 7: fpu_set(h, i, fpu_get(h, i) / b); break;
+            default: break;
+            }
+        }
+        return 0;
+    case 0xDD:
+        if (m.mod != 3) {
+            switch (reg) {
+            case 0: fpu_push(h, rd_m64(h, &m)); break;
+            case 2: wr_m64(h, &m, fpu_get(h, 0)); break;
+            case 3: wr_m64(h, &m, fpu_get(h, 0)); fpu_pop(h); break;
+            case 7: mem_w16(h, m.seg, m.addr, h->fpu_status); break;
+            default: break;
+            }
+        } else {
+            switch (reg) {
+            case 0: break;
+            case 2: fpu_set(h, i, fpu_get(h, 0)); break;
+            case 3: fpu_set(h, i, fpu_get(h, 0)); fpu_pop(h); break;
+            case 4: fpu_cmp(h, fpu_get(h, 0), fpu_get(h, i)); break;
+            case 5: fpu_cmp(h, fpu_get(h, 0), fpu_get(h, i)); fpu_pop(h); break;
+            default: break;
+            }
+        }
+        return 0;
+    case 0xDE:
+        if (m.mod != 3) {
+            b = (double)rd_i16(h, &m);
+            switch (reg) {
+            case 0: fpu_set(h, 0, fpu_get(h, 0) + b); break;
+            case 1: fpu_set(h, 0, fpu_get(h, 0) * b); break;
+            case 2: fpu_cmp(h, fpu_get(h, 0), b); break;
+            case 3: fpu_cmp(h, fpu_get(h, 0), b); fpu_pop(h); break;
+            case 4: fpu_set(h, 0, fpu_get(h, 0) - b); break;
+            case 5: fpu_set(h, 0, b - fpu_get(h, 0)); break;
+            case 6: fpu_set(h, 0, fpu_get(h, 0) / b); break;
+            default: fpu_set(h, 0, b / fpu_get(h, 0)); break;
+            }
+        } else {
+            b = fpu_get(h, 0);
+            switch (reg) {
+            case 0: fpu_set(h, i, fpu_get(h, i) + b); fpu_pop(h); break;
+            case 1: fpu_set(h, i, fpu_get(h, i) * b); fpu_pop(h); break;
+            case 3: fpu_cmp(h, fpu_get(h, 0), fpu_get(h, 1)); fpu_pop(h); fpu_pop(h); break;
+            case 4: fpu_set(h, i, b - fpu_get(h, i)); fpu_pop(h); break;
+            case 5: fpu_set(h, i, fpu_get(h, i) - b); fpu_pop(h); break;
+            case 6: fpu_set(h, i, b / fpu_get(h, i)); fpu_pop(h); break;
+            case 7: fpu_set(h, i, fpu_get(h, i) / b); fpu_pop(h); break;
+            default: break;
+            }
+        }
+        return 0;
+    default: /* 0xDF */
+        if (m.mod != 3) {
+            switch (reg) {
+            case 0: fpu_push(h, (double)rd_i16(h, &m)); break;
+            case 2: mem_w16(h, m.seg, m.addr, (uint16_t)fpu_round(fpu_get(h, 0))); break;
+            case 3: mem_w16(h, m.seg, m.addr, (uint16_t)fpu_round(fpu_get(h, 0))); fpu_pop(h); break;
+            case 5: fpu_push(h, (double)rd_i64(h, &m)); break;
+            case 7: {
+                int64_t v = (int64_t)(fpu_get(h, 0) >= 0 ? fpu_get(h, 0) + 0.5 : fpu_get(h, 0) - 0.5);
+                mem_w32(h, m.seg, m.addr, (uint32_t)v);
+                mem_w32(h, m.seg, (uint16_t)(m.addr + 4), (uint32_t)((uint64_t)v >> 32));
+                fpu_pop(h);
+                break;
+            }
+            default: break;
+            }
+        } else {
+            switch (reg) {
+            case 4: if (i == 0) h->ax = h->fpu_status; break;
+            case 5: fpu_cmpi(h, fpu_get(h, 0), fpu_get(h, i)); fpu_pop(h); break;
+            case 6: fpu_cmpi(h, fpu_get(h, 0), fpu_get(h, i)); fpu_pop(h); break;
+            default: break;
+            }
+        }
+        return 0;
+    }
 }
 
 void cpu_reset(Hlew *h) {
@@ -812,10 +1160,10 @@ int cpu_step(Hlew *h) {
         h->ax = (uint16_t)((h->ax & 0xFF00) | mem_r8(h, seg, (uint16_t)(h->bx + (h->ax & 0xFF))));
         return 0;
     }
+    case 0x9B: return 0;         /* fwait */
     case 0xD8: case 0xD9: case 0xDA: case 0xDB:
     case 0xDC: case 0xDD: case 0xDE: case 0xDF:
-        (void)decode_modrm(h);   /* no FPU: skip the instruction */
-        return 0;
+        return x87_exec(h, op);
 
     /* ---- E0..EF ---- */
     case 0xE0: case 0xE1: case 0xE2: {  /* loopne/loope/loop */
@@ -956,6 +1304,58 @@ int cpu_step(Hlew *h) {
         h->ip = off;
         h->cs = seg;
         return 0;
+    }
+
+    /* ---- 0F: 286/386 two-byte opcodes ---- */
+    case 0x0F: {
+        uint8_t op2 = fetch8(h);
+        if (op2 >= 0x80 && op2 <= 0x8F) {   /* Jcc rel16 */
+            int16_t rel = (int16_t)fetch16(h);
+            if (cond_true(h, op2 & 0x0F)) h->ip = (uint16_t)(h->ip + rel);
+            return 0;
+        }
+        if (op2 >= 0x90 && op2 <= 0x9F) {   /* SETcc r/m8 */
+            ModRM m = decode_modrm(h);
+            set_rm8(h, &m, cond_true(h, op2 & 0x0F) ? 1 : 0);
+            return 0;
+        }
+        switch (op2) {
+        case 0x00: {                        /* VERR / VERW */
+            ModRM m = decode_modrm(h);
+            h->zf = (get_rm16(h, &m) != 0);
+            h->cf = 0;
+            return 0;
+        }
+        case 0xAF: {                        /* IMUL r16, r/m16 */
+            ModRM m = decode_modrm(h);
+            int32_t a = (int16_t)rd_r16(h, m.reg);
+            int32_t b = (int16_t)get_rm16(h, &m);
+            int32_t r = a * b;
+            wr_r16(h, m.reg, (uint16_t)r);
+            h->cf = h->of = (r != (int16_t)r);
+            return 0;
+        }
+        case 0xB6: {                        /* MOVZX r16, r/m8 */
+            ModRM m = decode_modrm(h);
+            wr_r16(h, m.reg, (uint16_t)get_rm8(h, &m));
+            return 0;
+        }
+        case 0xB7:                          /* MOVZX r16, r/m16 */
+        case 0xBF: {                        /* MOVSX r16, r/m16 */
+            ModRM m = decode_modrm(h);
+            wr_r16(h, m.reg, get_rm16(h, &m));
+            return 0;
+        }
+        case 0xBE: {                        /* MOVSX r16, r/m8 */
+            ModRM m = decode_modrm(h);
+            wr_r16(h, m.reg, (uint16_t)(int16_t)(int8_t)get_rm8(h, &m));
+            return 0;
+        }
+        default:
+            win16_log(h, "unknown 0f %02x at %04x:%04x", op2, h->cs, (uint16_t)(h->ip - 2));
+            h->state = 2;
+            return 0;
+        }
     }
 
     default:

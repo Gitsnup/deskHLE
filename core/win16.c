@@ -28,15 +28,61 @@
  * selector, so LocalAlloc hands out real paragraphs of our flat memory.
  */
 typedef struct { uint16_t para; uint16_t size; int used; } HeapBlock;
-static HeapBlock heap[64];
+static HeapBlock heap[128];
 static uint16_t heap_next = 0x7000;
 static int heap_init;
+
+/* Global memory: a block is a run of paragraphs in the upper half of the
+ * 1 MiB space. GlobalLock returns a far pointer to it. The block table and
+ * the next free paragraph live in the machine (h->gheap, h->gnext), so each
+ * machine has its own heap. */
+static uint16_t global_alloc(Hlew *h, uint32_t bytes) {
+    int i;
+    uint16_t paras;
+    if (bytes > 0x70000u) return 0;
+    if (!h->gnext) h->gnext = h->m.heap_start ? h->m.heap_start : 0x64C0;
+    /* First fit in a block that was freed earlier. The game frees and
+     * reallocates its screen buffers as it changes screens. */
+    for (i = 0; i < 128; i++)
+        if (!h->gheap[i].used && h->gheap[i].para && h->gheap[i].size >= bytes) {
+            h->gheap[i].used = 1;
+            if (h->trace)
+                fprintf(stderr, "GlobalAlloc %u -> reuse %04x\n",
+                        (unsigned)bytes, h->gheap[i].para);
+            return h->gheap[i].para;
+        }
+    paras = (uint16_t)((bytes + 15) / 16 + 1);
+    for (i = 0; i < 128; i++) if (!h->gheap[i].used) break;
+    if (i >= 128) {
+        if (h->trace) fprintf(stderr, "GlobalAlloc %u: block table full\n", (unsigned)bytes);
+        return 0;
+    }
+    if ((uint32_t)h->gnext + paras >= 0xFFF0u) {
+        if (h->trace)
+            fprintf(stderr, "GlobalAlloc %u: no room at %04x\n", (unsigned)bytes, h->gnext);
+        return 0;
+    }
+    h->gheap[i].used = 1;
+    h->gheap[i].para = h->gnext;
+    h->gheap[i].size = bytes;
+    h->gnext = (uint16_t)(h->gnext + paras);
+    if (h->trace)
+        fprintf(stderr, "GlobalAlloc %u -> %04x (next %04x)\n",
+                (unsigned)bytes, h->gheap[i].para, h->gnext);
+    return h->gheap[i].para;
+}
+static GlobalBlock *global_block(Hlew *h, uint16_t para) {
+    int i;
+    for (i = 0; i < 128; i++)
+        if (h->gheap[i].used && h->gheap[i].para == para) return &h->gheap[i];
+    return NULL;
+}
 
 static uint16_t local_alloc(uint16_t bytes) {
     int i;
     uint16_t paras = (uint16_t)((bytes + 15) / 16 + 2);
     if (!heap_init) { memset(heap, 0, sizeof(heap)); heap_init = 1; }
-    for (i = 0; i < 64; i++)
+    for (i = 0; i < 128; i++)
         if (!heap[i].used) {
             heap[i].used = 1;
             heap[i].para = heap_next;
@@ -226,12 +272,102 @@ static int api_SelectObject(Hlew *h, uint16_t *args) {
             dc->pat = h->brush_pat[obj & 0x0F];
         } else if (obj >= 0x4000 && obj < 0x4010) {
             old = dc->brush;
-        } else if (obj >= 0x6000 && obj < 0x6010) {
+        } else if (obj >= 0x6000 && obj < 0x6040) {
             old = dc->bmp ? (uint16_t)(0x6000 + dc->bmp - 1) : 0;
             dc->bmp = (obj - 0x6000) + 1;
         }
     }
     RETW(old);
+    return 1;
+}
+/* CreateDIBitmap: convert a packed DIB (with its palette) to the core's
+ * 32-bit top-down bitmap, so BitBlt and the window painter can use it. */
+static int api_CreateDIBitmap(Hlew *h, uint16_t *args) {
+    uint16_t hdr_seg = PSEG(1), hdr_off = OFF(1);
+    uint16_t bmi_seg = PSEG(7), bmi_off = OFF(7);
+    uint16_t bits_seg = PSEG(5), bits_off = OFF(5);
+    uint32_t fdwInit = DW(3);
+    uint32_t biSize = mem_r32(h, hdr_seg, hdr_off);
+    int32_t w = (int32_t)mem_r32(h, hdr_seg, (uint16_t)(hdr_off + 4));
+    int32_t hh = (int32_t)mem_r32(h, hdr_seg, (uint16_t)(hdr_off + 8));
+    int bpp = mem_r16(h, hdr_seg, (uint16_t)(hdr_off + 14));
+    uint32_t comp = mem_r32(h, hdr_seg, (uint16_t)(hdr_off + 16));
+    uint32_t clrUsed = mem_r32(h, hdr_seg, (uint16_t)(hdr_off + 32));
+    int topdown = hh < 0;
+    int aw = w < 0 ? -w : w, ah = hh < 0 ? -hh : hh;
+    int id, x, y, i;
+    int src_stride;
+    uint32_t pal[256];
+    uint8_t *dst;
+
+    if (aw <= 0 || ah <= 0 || aw > 2048 || ah > 2048 || comp != 0) { RETW(0); return 1; }
+    if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 24 && bpp != 32) { RETW(0); return 1; }
+    for (id = 0; id < 64; id++) if (!h->bmp[id].w) break;
+    if (id >= 64) { RETW(0); return 1; }
+    dst = (uint8_t *)calloc(1, (size_t)aw * (size_t)ah * 4);
+    if (!dst) { RETW(0); return 1; }
+    h->bmp[id].w = aw;
+    h->bmp[id].h = ah;
+    h->bmp[id].bpp = 32;
+    h->bmp[id].stride = aw * 4;
+    h->bmp[id].topdown = 1;
+    h->bmp[id].bits = dst;
+
+    for (i = 0; i < 256; i++) pal[i] = 0;
+    if (bpp <= 8) {
+        int ncolors = clrUsed ? (int)clrUsed : (1 << bpp);
+        if (ncolors > 256) ncolors = 256;
+        for (i = 0; i < ncolors; i++) {
+            uint8_t b = mem_r8(h, bmi_seg, (uint16_t)(bmi_off + biSize + i * 4));
+            uint8_t g = mem_r8(h, bmi_seg, (uint16_t)(bmi_off + biSize + i * 4 + 1));
+            uint8_t r = mem_r8(h, bmi_seg, (uint16_t)(bmi_off + biSize + i * 4 + 2));
+            pal[i] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+        }
+    }
+    if (!(fdwInit & 4)) { RETW((uint16_t)(0x6000 + id)); return 1; }
+
+    src_stride = ((aw * bpp + 31) / 32) * 4;
+    for (y = 0; y < ah; y++) {
+        int sy = topdown ? y : ah - 1 - y;
+        for (x = 0; x < aw; x++) {
+            uint32_t c = 0;
+            uint16_t so = (uint16_t)(bits_off + sy * src_stride);
+            switch (bpp) {
+            case 1: {
+                uint8_t v = mem_r8(h, bits_seg, (uint16_t)(so + (x >> 3)));
+                c = pal[(v >> (7 - (x & 7))) & 1];
+                break;
+            }
+            case 4: {
+                uint8_t v = mem_r8(h, bits_seg, (uint16_t)(so + (x >> 1)));
+                c = pal[(x & 1) ? (v & 15) : (v >> 4)];
+                break;
+            }
+            case 8:
+                c = pal[mem_r8(h, bits_seg, (uint16_t)(so + x))];
+                break;
+            case 24: {
+                uint8_t b = mem_r8(h, bits_seg, (uint16_t)(so + x * 3));
+                uint8_t g = mem_r8(h, bits_seg, (uint16_t)(so + x * 3 + 1));
+                uint8_t r = mem_r8(h, bits_seg, (uint16_t)(so + x * 3 + 2));
+                c = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+                break;
+            }
+            default: {
+                uint8_t b = mem_r8(h, bits_seg, (uint16_t)(so + x * 4));
+                uint8_t g = mem_r8(h, bits_seg, (uint16_t)(so + x * 4 + 1));
+                uint8_t r = mem_r8(h, bits_seg, (uint16_t)(so + x * 4 + 2));
+                c = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+                break;
+            }
+            }
+            dst[(size_t)y * aw * 4 + (size_t)x * 4 + 0] = (uint8_t)(c & 0xFF);
+            dst[(size_t)y * aw * 4 + (size_t)x * 4 + 1] = (uint8_t)((c >> 8) & 0xFF);
+            dst[(size_t)y * aw * 4 + (size_t)x * 4 + 2] = (uint8_t)((c >> 16) & 0xFF);
+            dst[(size_t)y * aw * 4 + (size_t)x * 4 + 3] = 0xFF;
+        }
+    }
+    RETW((uint16_t)(0x6000 + id));
     return 1;
 }
 static int api_CreateBitmap(Hlew *h, uint16_t *args) {
@@ -241,8 +377,8 @@ static int api_CreateBitmap(Hlew *h, uint16_t *args) {
     (void)planes;
     if (w <= 0 || hh <= 0 || w > 1024 || hh > 1024) { RETW(0); return 1; }
     stride = ((w * (bpp ? bpp : 1) + 15) / 16) * 2;
-    for (id = 0; id < 16; id++) if (!h->bmp[id].w) break;
-    if (id >= 16) { RETW(0); return 1; }
+    for (id = 0; id < 64; id++) if (!h->bmp[id].w) break;
+    if (id >= 64) { RETW(0); return 1; }
     h->bmp[id].w = w;
     h->bmp[id].h = hh;
     h->bmp[id].bpp = bpp ? bpp : 1;
@@ -269,7 +405,7 @@ static int api_CreatePatternBrush(Hlew *h, uint16_t *args) {
     h->brush_pat[id] = 0;
     h->brush_color[id] = 0x008080u;
     if (hbmp >= 0x4000 && hbmp < 0x4010) src = hbmp & 0x0F;
-    else if (hbmp >= 0x6000 && hbmp < 0x6010) src = hbmp & 0x0F;
+    else if (hbmp >= 0x6000 && hbmp < 0x6040) src = hbmp & 0x3F;
     if (src >= 0) for (dst = 0; dst < 16; dst++) if (!h->bmp[dst].w) break;
     if (src >= 0 && dst < 16 && h->bmp[src].w > 0 && h->bmp[src].bits) {
         GdiBmp *s = &h->bmp[src], *d = &h->bmp[dst];
@@ -306,7 +442,7 @@ static int api_CreatePen(Hlew *h, uint16_t *args) {
 }
 static int api_DeleteObject(Hlew *h, uint16_t *args) {
     uint16_t obj = (uint16_t)args[0];
-    if (obj >= 0x6000 && obj < 0x6010) {
+    if (obj >= 0x6000 && obj < 0x6040) {
         int id = obj - 0x6000;
         if (h->bmp[id].bits) free(h->bmp[id].bits);
         memset(&h->bmp[id], 0, sizeof(GdiBmp));
@@ -435,7 +571,7 @@ static int api_GetTextColor(Hlew *h, uint16_t *args) {
  * it to the window with BitBlt. */
 uint16_t ui_create_mem_dc(Hlew *h) {
     int i;
-    for (i = 0; i < 8; i++) {
+    for (i = 0; i < HLEW_DCS; i++) {
         Dc *dc;
         if (h->dc[i].used) continue;
         dc = &h->dc[i];
@@ -475,8 +611,8 @@ static int api_CreateCompatibleBitmap(Hlew *h, uint16_t *args) {
     int w = W(1), hh = W(2), id;
     size_t stride;
     if (w <= 0 || hh <= 0 || w > 2048 || hh > 2048) { RETW(0); return 1; }
-    for (id = 0; id < 16; id++) if (!h->bmp[id].w) break;
-    if (id >= 16) { RETW(0); return 1; }
+    for (id = 0; id < 64; id++) if (!h->bmp[id].w) break;
+    if (id >= 64) { RETW(0); return 1; }
     stride = (size_t)w * 4;
     h->bmp[id].w = w;
     h->bmp[id].h = hh;
@@ -545,6 +681,149 @@ static int api_FillRect(Hlew *h, uint16_t *args) {
     if (br >= 0x2000 && br < 0x2010) col = h->brush_color[br & 0x0F];
     else if (br >= 0x3000 && br < 0x3008) col = h->brush_color[br - 0x3000];
     if (dc) gdi_fill(h, dc, l, t, r, b, col);
+    RETW(1);
+    return 1;
+}
+static int api_GlobalAlloc(Hlew *h, uint16_t *args) {
+    uint16_t flags = (uint16_t)W(0);
+    uint16_t para = global_alloc(h, DW(1));
+    (void)h;
+    if (flags & 2) RETW(para);
+    else RETL(para ? ((uint32_t)para << 16) : 0);
+    return 1;
+}
+static int api_GlobalLock(Hlew *h, uint16_t *args) {
+    GlobalBlock *b = global_block(h, (uint16_t)args[0]);
+    (void)h;
+    RETL(b ? ((uint32_t)b->para << 16) : 0);
+    return 1;
+}
+static int api_GlobalUnlock(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(0); return 1; }
+static int api_GlobalSize(Hlew *h, uint16_t *args) {
+    GlobalBlock *b = global_block(h, (uint16_t)args[0]);
+    (void)h;
+    RETL(b ? b->size : 0);
+    return 1;
+}
+static int api_GlobalFree(Hlew *h, uint16_t *args) {
+    GlobalBlock *b = global_block(h, (uint16_t)args[0]);
+    if (h->trace)
+        fprintf(stderr, "GlobalFree %04x -> %s\n", (unsigned)(uint16_t)args[0],
+                b ? "ok" : "no such block");
+    if (b) b->used = 0;
+    RETW(0);
+    return 1;
+}
+static int api_GetModuleFileName(Hlew *h, uint16_t *args) {
+    char name[64];
+    int n, cap = W(4);
+    snprintf(name, sizeof(name), "%s.EXE", h->module_name);
+    n = (int)strlen(name);
+    if (cap <= 0) { RETW(0); return 1; }
+    if (n > cap - 1) n = cap - 1;
+    mem_copyin(h, PSEG(2), OFF(2), name, (size_t)n);
+    mem_w8(h, PSEG(2), (uint16_t)(OFF(2) + n), 0);
+    RETW((uint16_t)n);
+    return 1;
+}
+static int api_GetDOSEnvironment(Hlew *h, uint16_t *args) {
+    uint16_t para = global_alloc(h, 16);
+    (void)args;
+    if (para) mem_w8(h, para, 0, 0);
+    RETL(para ? ((uint32_t)para << 16) : 0);
+    return 1;
+}
+/* ------------------------------------------------------------- file I/O */
+
+static int api__lopen(Hlew *h, uint16_t *args) {
+    char path[256];
+    int mode = W(2);
+    int fd;
+    mem_cstr(h, PSEG(0), OFF(0), path, sizeof(path));
+    /* _lopen opens an existing file. A write handle must not truncate it. */
+    fd = fileio_open(h, path, mode == 0 ? 0 : 2);
+    RETW((uint16_t)fd);
+    return 1;
+}
+static int api__lcreat(Hlew *h, uint16_t *args) {
+    char path[256];
+    int fd;
+    mem_cstr(h, PSEG(0), OFF(0), path, sizeof(path));
+    fd = fileio_open(h, path, 1);
+    RETW((uint16_t)fd);
+    return 1;
+}
+static int api__lread(Hlew *h, uint16_t *args) {
+    int fd = W(0), n = W(3);
+    char *buf;
+    int r;
+    if (n <= 0) { RETW(0); return 1; }
+    buf = (char *)malloc((size_t)n);
+    if (!buf) { RETW((uint16_t)-1); return 1; }
+    r = fileio_read(h, fd, buf, n);
+    if (r > 0) mem_copyin(h, PSEG(1), OFF(1), buf, r);
+    free(buf);
+    RETW((uint16_t)r);
+    return 1;
+}
+static int api__lwrite(Hlew *h, uint16_t *args) {
+    int fd = W(0), n = W(3);
+    char *buf;
+    int r;
+    if (n <= 0) { RETW(0); return 1; }
+    buf = (char *)malloc((size_t)n);
+    if (!buf) { RETW((uint16_t)-1); return 1; }
+    mem_copyout(h, PSEG(1), OFF(1), buf, n);
+    r = fileio_write(h, fd, buf, n);
+    free(buf);
+    RETW((uint16_t)r);
+    return 1;
+}
+static int api__llseek(Hlew *h, uint16_t *args) {
+    int fd = W(0);
+    long off = (long)(int32_t)DW(1);
+    int origin = W(3);
+    long r = fileio_seek(h, fd, off, origin);
+    RETL(r < 0 ? 0xFFFFFFFFu : (uint32_t)r);
+    return 1;
+}
+static int api__lclose(Hlew *h, uint16_t *args) {
+    RETW((uint16_t)fileio_close(h, W(0)));
+    return 1;
+}
+static int api_OpenFile(Hlew *h, uint16_t *args) {
+    char path[256];
+    int style = W(4);
+    int fd;
+    mem_cstr(h, PSEG(0), OFF(0), path, sizeof(path));
+    if (style & 0x1000)                  /* OF_CREATE */
+        fd = fileio_open(h, path, 1);
+    else
+        fd = fileio_open(h, path, (style & 3) == 0 ? 0 : 2);
+    /* OFSTRUCT: cBytes, fFixedDisk, nErrCode, reserved, szPathName */
+    mem_w8(h, PSEG(2), OFF(2), 136);
+    mem_w8(h, PSEG(2), (uint16_t)(OFF(2) + 1), 0);
+    mem_w16(h, PSEG(2), (uint16_t)(OFF(2) + 2), fd < 0 ? 2 : 0);
+    mem_w16(h, PSEG(2), (uint16_t)(OFF(2) + 4), 0);
+    mem_copyin(h, PSEG(2), (uint16_t)(OFF(2) + 6), path, (int)strlen(path) + 1);
+    RETW((uint16_t)fd);
+    return 1;
+}
+
+static int api_GetWinFlags(Hlew *h, uint16_t *args) {
+    (void)h; (void)args;
+    RETL(0x0001u | 0x0004u);   /* protected mode, 386, no FPU */
+    return 1;
+}
+static int api_LoadLibrary(Hlew *h, uint16_t *args) {
+    (void)h; (void)args;
+    RETW(1);                   /* a module handle; the DLL is not loaded */
+    return 1;
+}
+/* WIN87EM.1 is the floating-point emulator entry. The core skips the x87
+ * instructions, so the call only has to report success. */
+static int api_Win87em(Hlew *h, uint16_t *args) {
+    (void)h; (void)args;
     RETW(1);
     return 1;
 }
@@ -861,7 +1140,7 @@ static int api_EndPaint(Hlew *h, uint16_t *args) {
     ui_release_dc(h, (uint16_t)args[0]);
     if (w) {
         int i;
-        for (i = 0; i < 8; i++) if (h->dc[i].used && h->dc[i].hwnd == w->hwnd) h->dc[i].used = 0;
+        for (i = 0; i < HLEW_DCS; i++) if (h->dc[i].used && h->dc[i].hwnd == w->hwnd) h->dc[i].used = 0;
     }
     RETW(1);
     return 1;
@@ -1113,6 +1392,12 @@ static int api_LoadAccelerators(Hlew *h, uint16_t *args) { (void)h; (void)args; 
 static int api_TranslateAccelerator(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(0); return 1; }
 static int api_SetCursor(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(0x7001); return 1; }
 static int api_SetCursorPos(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(1); return 1; }
+static int api_GetCursorPos(Hlew *h, uint16_t *args) {
+    mem_w16(h, PSEG(0), OFF(0), (uint16_t)h->mouse_x);
+    mem_w16(h, PSEG(0), (uint16_t)(OFF(0) + 2), (uint16_t)h->mouse_y);
+    RETW(1);
+    return 1;
+}
 static int api_ShowCursor(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(1); return 1; }
 static int api_GetMenu(Hlew *h, uint16_t *args) {
     Hwnd *w = ui_find(h, (uint16_t)args[0]);
@@ -1395,8 +1680,8 @@ static int api_LoadBitmap(Hlew *h, uint16_t *args) {
     }
     if (w <= 0 || hgt <= 0 || w > 1024 || hgt > 1024) { RETW(0); return 1; }
     if (p + stride * hgt > len) { RETW(0); return 1; }
-    for (id = 0; id < 16; id++) if (!h->bmp[id].w) break;
-    if (id >= 16) { RETW(0); return 1; }
+    for (id = 0; id < 64; id++) if (!h->bmp[id].w) break;
+    if (id >= 64) { RETW(0); return 1; }
     h->bmp[id].w = w;
     h->bmp[id].h = hgt;
     h->bmp[id].bpp = bpp;
@@ -1571,6 +1856,13 @@ static int api_GetPixel(Hlew *h, uint16_t *args) {
     return 1;
 }
 
+/* ------------------------------------------------------------- MMSYSTEM */
+
+/* The game only needs sound to be accepted, not played. */
+static int api_SndPlaySound(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(1); return 1; }
+static int api_MciSendString(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(0); return 1; }
+static int api_MMRet0(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(0); return 1; }
+
 /* --------------------------------------------------------------- registry */
 
 static const WinApi win16_api[] = {
@@ -1588,6 +1880,7 @@ static const WinApi win16_api[] = {
     {"TextOut", 12, api_TextOut},
     {"SelectObject", 4, api_SelectObject},
     {"CreateBitmap", 12, api_CreateBitmap},
+    {"CreateDIBitmap", 20, api_CreateDIBitmap},
     {"CreatePatternBrush", 2, api_CreatePatternBrush},
     {"CreateSolidBrush", 4, api_CreateSolidBrush},
     {"CreatePen", 8, api_CreatePen},
@@ -1618,6 +1911,22 @@ static const WinApi win16_api[] = {
     {"GetInstanceData", 8, api_GetInstanceData},
     {"lstrlen", 4, api_lstrlen},
     {"GetProcAddress", 6, api_GetProcAddress},
+    {"GetWinFlags", 0, api_GetWinFlags},
+    {"GetModuleFileName", 8, api_GetModuleFileName},
+    {"GetDOSEnvironment", 0, api_GetDOSEnvironment},
+    {"OpenFile", 10, api_OpenFile},
+    {"_lopen", 6, api__lopen},
+    {"_lcreat", 6, api__lcreat},
+    {"_lread", 8, api__lread},
+    {"_lwrite", 8, api__lwrite},
+    {"_llseek", 8, api__llseek},
+    {"_lclose", 2, api__lclose},
+    {"LoadLibrary", 4, api_LoadLibrary},
+    {"GlobalAlloc", 6, api_GlobalAlloc},
+    {"GlobalLock", 2, api_GlobalLock},
+    {"GlobalUnlock", 2, api_GlobalUnlock},
+    {"GlobalSize", 2, api_GlobalSize},
+    {"GlobalFree", 2, api_GlobalFree},
     {"GetPrivateProfileInt", 14, api_GetPrivateProfileInt},
     {"GetProfileInt", 10, api_GetProfileInt},
     {"GetProfileString", 18, api_GetProfileString},
@@ -1669,6 +1978,7 @@ static const WinApi win16_api[] = {
     {"TranslateAccelerator", 8, api_TranslateAccelerator},
     {"SetCursor", 2, api_SetCursor},
     {"SetCursorPos", 4, api_SetCursorPos},
+    {"GetCursorPos", 4, api_GetCursorPos},
     {"ShowCursor", 2, api_ShowCursor},
     {"GetMenu", 2, api_GetMenu},
     {"LoadMenu", 6, api_LoadMenu},
@@ -1709,9 +2019,41 @@ const char *win16_name_for(const char *module, int ordinal) {
     return NULL;
 }
 
-const WinApi *win16_lookup(const char *module, int ordinal) {
-    const char *name = win16_name_for(module, ordinal);
+const WinApi *win16_lookup_name(const char *module, const char *name) {
     int i;
+    if (!name) return NULL;
+    if (module && (module[0] == 'M' || module[0] == 'm')) {
+        static const WinApi mm[] = {
+            {"sndPlaySound", 6, api_SndPlaySound},
+            {"mciSendString", 12, api_MciSendString},
+            {"waveOutGetNumDevs", 0, api_MMRet0},
+            {"waveOutOpen", 18, api_MMRet0},
+            {"waveOutClose", 2, api_MMRet0},
+            {"waveOutPrepareHeader", 8, api_MMRet0},
+            {"waveOutUnprepareHeader", 8, api_MMRet0},
+            {"waveOutWrite", 8, api_MMRet0},
+            {"waveOutReset", 2, api_MMRet0},
+            {"timeGetDevCaps", 6, api_MMRet0},
+            {"timeBeginPeriod", 2, api_MMRet0},
+            {"timeEndPeriod", 2, api_MMRet0},
+            {NULL, 0, NULL}
+        };
+        for (i = 0; mm[i].name; i++)
+            if (strcmp(mm[i].name, name) == 0) return &mm[i];
+    }
+    for (i = 0; win16_api[i].name; i++)
+        if (strcmp(win16_api[i].name, name) == 0) return &win16_api[i];
+    return NULL;
+}
+
+const WinApi *win16_lookup(const char *module, int ordinal) {
+    const char *name;
+    int i;
+    if (module && (module[0] == 'W' || module[0] == 'w') && ordinal == 1) {
+        static const WinApi win87em = {"WIN87EM.1", 0, api_Win87em};
+        return &win87em;
+    }
+    name = win16_name_for(module, ordinal);
     if (!name) return NULL;
     for (i = 0; win16_api[i].name; i++)
         if (strcmp(win16_api[i].name, name) == 0) return &win16_api[i];

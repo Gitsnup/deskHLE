@@ -29,6 +29,10 @@ Hlew *hlew_open(const uint8_t *image, size_t size);
 
 void hlew_close(Hlew *h);
 
+/* Folder that holds the program's data files (BMP, DAT, WAV). The guest
+ * opens files by name; a relative name is looked up in this folder. */
+void hlew_set_file_root(Hlew *h, const char *dir);
+
 /* Run guest code. Stops when the guest is idle (waiting for input), when
  * max_steps instructions have run, or when the program ends.
  * Return: 0 = idle/waiting for input, 1 = still runnable, 2 = program ended. */

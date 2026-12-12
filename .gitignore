@@ -21,3 +21,4 @@ tools/android-sdk/
 tools/gradle/
 out/
 ref/
+backup/

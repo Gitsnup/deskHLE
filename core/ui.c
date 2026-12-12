@@ -513,7 +513,7 @@ uint16_t ui_create_window(Hlew *h, uint16_t parent, const char *cls, const char 
                           int x, int y, int cx, int cy, uint32_t style, uint16_t menu) {
     Hwnd *w;
     uint16_t seg = 0, off = 0;
-    if (h->nwin >= 16) return 0;
+    if (h->nwin >= 128) return 0;
     w = &h->win[h->nwin];
     memset(w, 0, sizeof(*w));
     w->hwnd = h->next_hwnd;
@@ -614,7 +614,7 @@ uint16_t ui_get_dc(Hlew *h, uint16_t hwnd) {
     int i;
     Dc *dc;
     if (!w) return 0;
-    for (i = 0; i < 8; i++) {
+    for (i = 0; i < HLEW_DCS; i++) {
         if (!h->dc[i].used) {
             dc = &h->dc[i];
             memset(dc, 0, sizeof(*dc));
@@ -642,12 +642,12 @@ uint16_t ui_get_dc(Hlew *h, uint16_t hwnd) {
 
 void ui_release_dc(Hlew *h, uint16_t hdc) {
     int i;
-    for (i = 0; i < 8; i++) if (h->dc[i].used && h->dc[i].hdc == hdc) h->dc[i].used = 0;
+    for (i = 0; i < HLEW_DCS; i++) if (h->dc[i].used && h->dc[i].hdc == hdc) h->dc[i].used = 0;
 }
 
 Dc *ui_dc(Hlew *h, uint16_t hdc) {
     int i;
-    for (i = 0; i < 8; i++) if (h->dc[i].used && h->dc[i].hdc == hdc) return &h->dc[i];
+    for (i = 0; i < HLEW_DCS; i++) if (h->dc[i].used && h->dc[i].hdc == hdc) return &h->dc[i];
     return NULL;
 }
 
@@ -862,7 +862,7 @@ void hlew_char(Hlew *h, int ch) {
 void ui_add_control(Hlew *h, uint16_t parent, int cls, int x, int y, int cx, int cy,
                     uint16_t id, const char *text) {
     Control *c;
-    if (h->nctl >= 16) return;
+    if (h->nctl >= 64) return;
     c = &h->ctl[h->nctl++];
     memset(c, 0, sizeof(*c));
     c->id = id;

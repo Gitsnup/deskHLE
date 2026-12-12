@@ -16,6 +16,18 @@ Java_org_deskhle_Native_open(JNIEnv *env, jclass cls, jbyteArray exe)
     return (jlong)(intptr_t)h;
 }
 
+JNIEXPORT void JNICALL
+Java_org_deskhle_Native_setFileRoot(JNIEnv *env, jclass cls, jlong handle, jstring dir)
+{
+    Hlew *h = (Hlew *)(intptr_t)handle;
+    const char *path;
+    if (!h || !dir) return;
+    path = (*env)->GetStringUTFChars(env, dir, NULL);
+    if (!path) return;
+    hlew_set_file_root(h, path);
+    (*env)->ReleaseStringUTFChars(env, dir, path);
+}
+
 JNIEXPORT jint JNICALL
 Java_org_deskhle_Native_run(JNIEnv *env, jclass cls, jlong handle, jint maxSteps)
 {

@@ -132,6 +132,7 @@ typedef struct {
     int import_mod[192];
     char import_name[192][40];
     uint16_t entry_ip, entry_cs;
+    uint16_t heap_start;        /* first free paragraph above the segments */
     int ne_version;
     int heap_size, stack_size;
     int autodata_seg;
@@ -139,6 +140,8 @@ typedef struct {
 
 #define HLEW_CLASS_WORDS 8
 #define HLEW_TIMERS 8
+/* A program can hold several DCs at once: Brickbuster keeps nine. */
+#define HLEW_DCS 32
 
 typedef struct {
     int used;
@@ -147,6 +150,21 @@ typedef struct {
     int elapse;
     uint32_t next;
 } Timer;
+
+/* One open host file. The handle the guest sees is the index + 5, so it
+ * matches the DOS handle range (0-4 are the standard devices). */
+typedef struct {
+    int used;
+    FILE *fp;
+} HostFile;
+
+/* One block of the guest global heap. The block is a run of paragraphs in
+ * RAM; GlobalLock returns a far pointer to it. */
+typedef struct {
+    uint16_t para;
+    uint32_t size;
+    int used;
+} GlobalBlock;
 
 struct Hlew {
     uint8_t ram[RAM_SIZE];
@@ -171,12 +189,12 @@ struct Hlew {
     int clear_desktop;          /* desktop must be repainted under the windows */
 
     /* window system */
-    Hwnd win[16];
+    Hwnd win[128];
     int nwin;
     uint16_t next_hwnd;
-    Control ctl[16];
+    Control ctl[64];
     int nctl;
-    Dc dc[8];
+    Dc dc[HLEW_DCS];
     uint16_t next_hdc;
     Msg queue[64];
     int qhead, qtail;
@@ -192,10 +210,24 @@ struct Hlew {
     uint32_t pen_color[16];
     int brush_used[16];
     int brush_pat[16];          /* 0 = solid, else bitmap index+1 */
-    GdiBmp bmp[16];
+    GdiBmp bmp[64];
 
     /* timers: a program may run several at once (Tetris uses two) */
     Timer timer[HLEW_TIMERS];
+
+    /* host files: the program's data files live next to its EXE */
+    char file_root[512];
+    HostFile files[16];
+
+    /* global heap: the block table and the first free paragraph belong to
+     * this machine, so two machines never share a heap */
+    GlobalBlock gheap[128];
+    uint16_t gnext;
+
+    /* x87 stack: the game uses floating point for its physics */
+    double fpu_st[8];
+    int fpu_top;
+    uint16_t fpu_ctrl, fpu_status;
 
     /* class words (GetClassWord/SetClassWord), keyed by offset + 1 */
     int16_t class_word_off[HLEW_CLASS_WORDS];
@@ -310,8 +342,19 @@ void ui_set_window_menu(Hlew *h, Hwnd *w, uint16_t handle);
 int ui_menu_click(Hlew *h, int x, int y, int buttons);
 void ui_menu_close(Hlew *h);
 
+/* host file I/O (fileio.c) */
+void hlew_set_file_root(Hlew *h, const char *dir);
+int fileio_open(Hlew *h, const char *path, int mode);
+int fileio_close(Hlew *h, int fd);
+int fileio_read(Hlew *h, int fd, void *buf, int n);
+int fileio_write(Hlew *h, int fd, const void *buf, int n);
+long fileio_seek(Hlew *h, int fd, long off, int whence);
+long fileio_size(Hlew *h, int fd);
+int fileio_delete(Hlew *h, const char *path);
+
 /* API registry */
 const WinApi *win16_lookup(const char *module, int ordinal);
+const WinApi *win16_lookup_name(const char *module, const char *name);
 const char *win16_name_for(const char *module, int ordinal);
 void user_timers(Hlew *h);
 void win16_log(Hlew *h, const char *fmt, ...);

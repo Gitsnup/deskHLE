@@ -157,6 +157,8 @@ Hlew *hlew_open(const uint8_t *image, size_t size) {
                 h->cs, h->ip, h->ds, h->di, h->si, h->es, h->bx, (int)h->dx);
 
     h->seg_ovr = -1;
+    h->fpu_ctrl = 0x037F;
+    h->fpu_top = 0;
     h->screen_w = HLEW_SCREEN_W;
     h->screen_h = HLEW_SCREEN_H;
     h->state = 1;
@@ -169,7 +171,18 @@ Hlew *hlew_open(const uint8_t *image, size_t size) {
     return h;
 }
 
-void hlew_close(Hlew *h) { free(h); }
+void hlew_close(Hlew *h) {
+    int i;
+    if (!h) return;
+    for (i = 0; i < 16; i++) {
+        if (h->files[i].used) {
+            fclose(h->files[i].fp);
+            h->files[i].used = 0;
+            h->files[i].fp = NULL;
+        }
+    }
+    free(h);
+}
 
 int hlew_run(Hlew *h, int max_steps) {
     int i;

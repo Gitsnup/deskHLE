@@ -134,6 +134,15 @@ int main(int argc, char **argv) {
 
     h = hlew_open(img, (size_t)size);
     if (!h) { fprintf(stderr, "load failed\n"); return 1; }
+    {
+        char root[512];
+        char *slash;
+        snprintf(root, sizeof(root), "%s", argv[1]);
+        slash = strrchr(root, '/');
+        if (slash) *slash = 0;
+        else snprintf(root, sizeof(root), ".");
+        hlew_set_file_root(h, root);
+    }
     printf("DS=%04x data@0x10=%04x 0x14=%04x cs=%04x sp=%04x si=%04x di=%04x\n",
            h->ds, mem_r16(h, h->ds, 0x10), mem_r16(h, h->ds, 0x14), h->cs, h->sp, h->si, h->di);
     { int i; printf("data:"); for (i = 0; i < 40; i++) printf(" %02x", mem_r8(h, h->ds, (uint16_t)i)); printf("\n"); }

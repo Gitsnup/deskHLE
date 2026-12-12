@@ -22,7 +22,7 @@ static void dc_limits(Hlew *h, Dc *dc, int *l, int *t, int *r, int *b)
 /* Pixel slot of the DC target: its selected bitmap, or the screen. */
 static uint32_t *dc_slot(Hlew *h, Dc *dc, int x, int y)
 {
-    if (dc->bmp > 0 && dc->bmp <= 16) {
+    if (dc->bmp > 0 && dc->bmp <= 64) {
         GdiBmp *b = &h->bmp[dc->bmp - 1];
         if (b->bits == NULL || b->w <= 0 || b->h <= 0) return NULL;
         if (x < 0 || y < 0 || x >= b->w || y >= b->h) return NULL;
@@ -48,7 +48,7 @@ uint32_t gdi_dc_px(Hlew *h, Dc *dc, int x, int y)
 {
     uint32_t *p;
     if (dc == NULL) return 0xFFFFFFu;
-    if (dc->bmp > 0 && dc->bmp <= 16) {
+    if (dc->bmp > 0 && dc->bmp <= 64) {
         GdiBmp *b = &h->bmp[dc->bmp - 1];
         if (b->bits && b->w > 0 && b->h > 0 && b->bpp != 32)
             return bmp_px(b, x, y);

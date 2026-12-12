@@ -243,6 +243,13 @@ public class EmulatorActivity extends Activity {
             status.setText("not a 16-bit Windows program: " + file.getName());
             return;
         }
+        // The program opens its data files by name; they sit next to the EXE.
+        File root = file.getParentFile();
+        if (root != null) {
+            synchronized (lock) {
+                Native.setFileRoot(core, root.getAbsolutePath());
+            }
+        }
         status.setText("");
         running = true;
         thread = new Thread(this::loop, "deskhle-core");
