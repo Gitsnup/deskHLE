@@ -63,12 +63,12 @@ static void load_resources(Hlew *h) {
         p += 8;
         for (i = 0; i < count; i++) {
             NeRes *r;
-            if (p + 12 > size || h->nres >= 64) return;
+            if (p + 12 > size || h->nres >= 256) return;
             r = &h->res[h->nres];
             memset(r, 0, sizeof(*r));
             r->type = (uint16_t)(type & 0x7FFF);
-            r->off = (uint16_t)(rd16(image + p) << shift);
-            r->len = (uint16_t)(rd16(image + p + 2) << shift);
+            r->off = (uint32_t)rd16(image + p) << shift;
+            r->len = (uint32_t)rd16(image + p + 2) << shift;
             r->flags = rd16(image + p + 4);
             res_name(h, names, rd16(image + p + 6), r);
             h->nres++;

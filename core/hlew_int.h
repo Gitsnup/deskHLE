@@ -30,8 +30,8 @@ typedef struct {
 /* One entry of the NE resource table. */
 typedef struct {
     uint16_t type;      /* RT_* value, the 0x8000 flag is removed */
-    uint16_t off;       /* file offset of the data */
-    uint16_t len;
+    uint32_t off;       /* file offset of the data; Solitaire II passes 64 KiB */
+    uint32_t len;
     uint16_t flags;
     int name_is_id;
     uint16_t name_id;
@@ -71,6 +71,7 @@ typedef struct {
     int is_dialog;
     uint32_t bg;                /* class background colour */
     int needs_bg;               /* client must be erased before painting */
+    int16_t word[16];           /* window words, Get/SetWindowWord */
     char title[128];
 } Hwnd;
 
@@ -120,6 +121,7 @@ typedef struct {
     int w, h, bpp, stride, topdown;
     uint8_t *bits;
     uint32_t fg, bg;
+    uint32_t pal[256];          /* colour table of a 4 or 8 bit bitmap */
 } GdiBmp;
 
 /* NE module. */
@@ -248,7 +250,7 @@ struct Hlew {
     uint8_t *image;
     size_t image_size;
     uint16_t ne_off;
-    NeRes res[64];
+    NeRes res[256];             /* Solitaire II holds more than 64 resources */
     int nres;
 
     /* menus */

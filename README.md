@@ -3,8 +3,9 @@
 DeskHLE is a high level emulator for Windows 3.x programs, for Android and for
 the desktop. It does not emulate a PC. It loads a 16-bit Windows program (an NE
 `.EXE`), interprets its x86 code, and answers the Windows API itself: the
-KERNEL, USER and GDI calls act on a virtual 640x480 screen and a virtual
-window manager.
+KERNEL, USER and GDI calls act on a virtual screen and a virtual window
+manager. The screen is 640x480, and it grows to 800x600 when a program asks
+for a window that large.
 
 ## What works
 
@@ -22,6 +23,9 @@ window manager.
   `CAKE.EXE` for Windows 1.x and `CAKEW3.EXE` for Windows 3.x. The cake draws
   with its text, the Candles menu starts the flickering flames, and both menu
   commands reach the program.
+- Tested with Solitaire II (`win3_winsol2` from the Internet Archive): the
+  screen grows to 800x600, the menu deals a game, the cards draw, and a click
+  moves a card.
 
 ## Layout
 

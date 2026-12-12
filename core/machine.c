@@ -159,8 +159,8 @@ Hlew *hlew_open(const uint8_t *image, size_t size) {
     h->seg_ovr = -1;
     h->fpu_ctrl = 0x037F;
     h->fpu_top = 0;
-    h->screen_w = HLEW_SCREEN_W;
-    h->screen_h = HLEW_SCREEN_H;
+    h->screen_w = HLEW_DESKTOP_W;
+    h->screen_h = HLEW_DESKTOP_H;
     h->state = 1;
     h->qhead = h->qtail = 0;
     h->next_hwnd = 0x1000;

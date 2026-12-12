@@ -432,6 +432,10 @@ static int api_CreateBitmap(Hlew *h, uint16_t *args) {
     h->bmp[id].bpp = bpp ? bpp : 1;
     h->bmp[id].stride = stride;
     h->bmp[id].topdown = 0;
+    if (h->bmp[id].bpp == 8) {
+        /* A created 8 bit bitmap has no colour table: draw it as grey. */
+        for (i = 0; i < 256; i++) h->bmp[id].pal[i] = ((uint32_t)i << 16) | ((uint32_t)i << 8) | (uint32_t)i;
+    }
     h->bmp[id].bits = (uint8_t *)calloc(1, (size_t)(stride * hh));
     if (OFF(4) && PSEG(4) && h->bmp[id].bits) {
         for (i = 0; i < hh; i++)
@@ -516,14 +520,13 @@ static int api_DeleteObject(Hlew *h, uint16_t *args) {
 }
 static int api_GetDeviceCaps(Hlew *h, uint16_t *args) {
     int idx = W(1), v = 0;
-    (void)h;
     switch (idx) {
     case 0: v = 0x0100; break;
     case 2: v = 1; break;
     case 4: v = 169; break;
     case 6: v = 127; break;
-    case 8: v = HLEW_SCREEN_W; break;
-    case 10: v = HLEW_SCREEN_H; break;
+    case 8: v = h->screen_w; break;
+    case 10: v = h->screen_h; break;
     case 12: v = 8; break;
     case 14: v = 1; break;
     case 16: v = 16; break;
@@ -724,6 +727,27 @@ static int api_FillRect(Hlew *h, uint16_t *args) {
     RETW(1);
     return 1;
 }
+static int api_GlobalReAlloc(Hlew *h, uint16_t *args) {
+    GlobalBlock *b = global_block(h, (uint16_t)args[0]);
+    uint32_t n = DW(1);
+    if (!b) { RETW(0); return 1; }
+    b->size = n;
+    RETW(b->para);
+    return 1;
+}
+static int api_GlobalHandle(Hlew *h, uint16_t *args) {
+    GlobalBlock *b = global_block(h, (uint16_t)args[0]);
+    RETW(b ? b->para : 0);
+    return 1;
+}
+static int api_LocalReAlloc(Hlew *h, uint16_t *args) {
+    int i, paras = (int)((DW(1) + 15u) / 16u + 2u);
+    (void)h;
+    for (i = 0; i < 64; i++)
+        if (heap[i].used && heap[i].para == (uint16_t)args[0]) { heap[i].size = (uint16_t)paras; break; }
+    RETW((uint16_t)args[0]);
+    return 1;
+}
 static int api_GlobalAlloc(Hlew *h, uint16_t *args) {
     uint16_t flags = (uint16_t)W(0);
     uint16_t para = global_alloc(h, DW(1));
@@ -918,6 +942,7 @@ static int api_LocalFree(Hlew *h, uint16_t *args) {
 static int api_LockSegment(Hlew *h, uint16_t *args) { (void)h; RETW((uint16_t)args[0]); return 1; }
 static int api_UnlockSegment(Hlew *h, uint16_t *args) { (void)h; RETW((uint16_t)args[0]); return 1; }
 static int api_GetModuleUsage(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(1); return 1; }
+static int api_FreeProcInstance(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(1); return 1; }
 static int api_MakeProcInstance(Hlew *h, uint16_t *args) {
     uint32_t fp = ((uint32_t)PSEG(0) << 16) | OFF(0);
     (void)h;
@@ -1047,12 +1072,22 @@ static int api_CreateWindow(Hlew *h, uint16_t *args) {
     mem_cstr(h, PSEG(2), OFF(2), title, sizeof(title));
     {
         int wx = SP(6), wy = SP(7), wcx = W(8), wcy = W(9);
+        /* A program may ask for a window bigger than the desktop: Solitaire II
+         * needs 800x600. Grow the screen to hold it when the framebuffer can. */
+        if (wcx > 0 && wcx != 0x8000 && wcx > h->screen_w && wcx <= HLEW_SCREEN_W) {
+            h->screen_w = wcx;
+            h->clear_desktop = 1;
+        }
+        if (wcy > 0 && wcy != 0x8000 && wcy > h->screen_h && wcy <= HLEW_SCREEN_H) {
+            h->screen_h = wcy;
+            h->clear_desktop = 1;
+        }
         /* CW_USEDEFAULT lets Windows pick the size; 0 or a negative size is
          * just as unusable, so give those the same default. */
-        if (wcx == 0x8000 || wcx <= 0) wcx = (HLEW_SCREEN_W * 7) / 8;
-        if (wcy == 0x8000 || wcy <= 0) wcy = (HLEW_SCREEN_H * 7) / 8;
-        if (wx == -32768) { wx = (HLEW_SCREEN_W - wcx) / 2; if (wx < 0) wx = 0; }
-        if (wy == -32768) { wy = (HLEW_SCREEN_H - wcy) / 2; if (wy < 0) wy = 0; }
+        if (wcx == 0x8000 || wcx <= 0) wcx = (h->screen_w * 7) / 8;
+        if (wcy == 0x8000 || wcy <= 0) wcy = (h->screen_h * 7) / 8;
+        if (wx == -32768) { wx = (h->screen_w - wcx) / 2; if (wx < 0) wx = 0; }
+        if (wy == -32768) { wy = (h->screen_h - wcy) / 2; if (wy < 0) wy = 0; }
         hwnd = ui_create_window(h, (uint16_t)args[10], cls, title, wx, wy, wcx, wcy,
                                 DW(4), (uint16_t)args[11]);
     }
@@ -1300,6 +1335,29 @@ static int api_SetFocus(Hlew *h, uint16_t *args) {
 }
 /* Class words are per class, but these programs keep one window per class, so
  * a small table keyed by offset is enough. */
+static int api_GetWindowWord(Hlew *h, uint16_t *args) {
+    Hwnd *w = ui_find(h, (uint16_t)args[0]);
+    int off = SP(1);
+    int v = 0;
+    if (w) {
+        if (off == -4) v = w->wndproc_off;
+        else if (off == -6) v = SEG_GUEST_BASE;     /* hInstance */
+        else if (off == -8) v = w->parent;
+        else if (off == -12) v = 0;                 /* child id */
+        else if (off == -16) v = (int)(w->style & 0xFFFFu);
+        else if (off >= 0 && off / 2 < 16) v = w->word[off / 2];
+    }
+    RETW((uint16_t)v);
+    return 1;
+}
+static int api_SetWindowWord(Hlew *h, uint16_t *args) {
+    Hwnd *w = ui_find(h, (uint16_t)args[0]);
+    int off = SP(1);
+    uint16_t v = (uint16_t)args[2];
+    if (w && off >= 0 && off / 2 < 16) w->word[off / 2] = (int16_t)v;
+    RETW(v);
+    return 1;
+}
 static int api_GetClassWord(Hlew *h, uint16_t *args) {
     int i, off = (int16_t)W(1);
     for (i = 0; i < HLEW_CLASS_WORDS; i++)
@@ -1369,15 +1427,14 @@ static int api_GetKeyState(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(
 static int api_MessageBeep(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(1); return 1; }
 static int api_GetSystemMetrics(Hlew *h, uint16_t *args) {
     int v = 0;
-    (void)h;
     switch (W(0)) {
-    case 0: v = HLEW_SCREEN_W; break;
-    case 1: v = HLEW_SCREEN_H; break;
+    case 0: v = h->screen_w; break;
+    case 1: v = h->screen_h; break;
     case 4: v = 18; break;
     case 5: case 6: v = 3; break;
     case 11: case 12: v = 3; break;
     case 15: v = 0; break;
-    case 16: v = HLEW_SCREEN_W; break;
+    case 16: v = h->screen_w; break;
     case 17: v = 18; break;
     case 32: case 33: v = 3; break;
     default: v = 0; break;
@@ -1678,19 +1735,23 @@ static int api_LoadBitmap(Hlew *h, uint16_t *args) {
     const uint8_t *r;
     int len = 0, w, hgt, bpp, stride, id, row, p, flip = 1;
     uint32_t fg = 0xFFFFFFu, bg = 0x000000u;
+    uint32_t pal[256];
+    int npal = 0, i;
     char nm[32];
 
     /* A Win 1 program passes the resource name as a near pointer: the segment
      * word is 0 and the offset counts from DS. MAKEINTRESOURCE(id) has the same
-     * shape, so a small offset that does not point at text is an id. */
+     * shape, so try the number as a resource id first, then as a name. */
     if (PSEG(1) == 0) {
         int c0 = OFF(1) ? mem_r8(h, h->ds, OFF(1)) : 0;
-        if (c0 >= 32 && c0 <= 126) {
+        r = ne_resource(h, 2, (int)OFF(1), NULL, &len);
+        if (r) {
+            snprintf(nm, sizeof(nm), "#%d", OFF(1));
+        } else if (c0 >= 32 && c0 <= 126) {
             mem_cstr(h, h->ds, OFF(1), nm, sizeof(nm));
             r = ne_resource(h, 2, 0, nm, &len);
         } else {
             snprintf(nm, sizeof(nm), "#%d", OFF(1));
-            r = ne_resource(h, 2, (int)OFF(1), NULL, &len);
         }
     } else {
         mem_cstr(h, PSEG(1), OFF(1), nm, sizeof(nm));
@@ -1699,6 +1760,7 @@ static int api_LoadBitmap(Hlew *h, uint16_t *args) {
     win16_log(h, "LoadBitmap '%s' -> %s", nm, r ? "found" : "missing");
     if (!r || len < 16) { RETW(0); return 1; }
 
+    memset(pal, 0, sizeof(pal));
     if (r[0] == 40 && r[1] == 0) {
         w = (int)((uint32_t)r[4] | ((uint32_t)r[5] << 8) | ((uint32_t)r[6] << 16) | ((uint32_t)r[7] << 24));
         hgt = (int)((uint32_t)r[8] | ((uint32_t)r[9] << 8) | ((uint32_t)r[10] << 16) | ((uint32_t)r[11] << 24));
@@ -1708,12 +1770,27 @@ static int api_LoadBitmap(Hlew *h, uint16_t *args) {
         if (bpp > 0 && bpp <= 8) {
             int ncol = 1 << bpp;
             if (p + ncol * 4 <= len) {
-                if (bpp == 1) {
-                    bg = (uint32_t)r[p] | ((uint32_t)r[p + 1] << 8) | ((uint32_t)r[p + 2] << 16);
-                    fg = (uint32_t)r[p + 4] | ((uint32_t)r[p + 5] << 8) | ((uint32_t)r[p + 6] << 16);
-                }
+                for (i = 0; i < ncol; i++)
+                    pal[i] = (uint32_t)r[p + i * 4] | ((uint32_t)r[p + i * 4 + 1] << 8) |
+                             ((uint32_t)r[p + i * 4 + 2] << 16);
+                npal = ncol;
                 p += ncol * 4;      /* the colour table is not part of the bits */
             }
+        }
+    } else if (r[0] == 12 && r[1] == 0 && r[2] == 0 && r[3] == 0) {
+        /* BITMAPCOREHEADER: 16 bit size and a three byte colour table. */
+        w = (int)(r[4] | (r[5] << 8));
+        hgt = (int)(r[6] | (r[7] << 8));
+        bpp = (int)(r[10] | (r[11] << 8));
+        p = 12;
+        stride = (((w * (bpp ? bpp : 1)) + 31) / 32) * 4;
+        if (bpp > 0 && bpp <= 8 && p + (1 << bpp) * 3 <= len) {
+            int ncol = 1 << bpp;
+            for (i = 0; i < ncol; i++)
+                pal[i] = (uint32_t)r[p + i * 3] | ((uint32_t)r[p + i * 3 + 1] << 8) |
+                         ((uint32_t)r[p + i * 3 + 2] << 16);
+            npal = ncol;
+            p += ncol * 3;
         }
     } else {
         /* Win 1: version, width, height, bytes per row, planes, bits, unused. */
@@ -1726,6 +1803,12 @@ static int api_LoadBitmap(Hlew *h, uint16_t *args) {
     }
     if (w <= 0 || hgt <= 0 || w > 1024 || hgt > 1024) { RETW(0); return 1; }
     if (p + stride * hgt > len) { RETW(0); return 1; }
+    if (npal > 0) {
+        if (bpp == 1) {
+            bg = pal[0];
+            fg = pal[1];
+        }
+    }
     for (id = 0; id < 64; id++) if (!h->bmp[id].w) break;
     if (id >= 64) { RETW(0); return 1; }
     h->bmp[id].w = w;
@@ -1735,6 +1818,7 @@ static int api_LoadBitmap(Hlew *h, uint16_t *args) {
     h->bmp[id].topdown = 1;      /* the rows are stored top down below */
     h->bmp[id].fg = fg;
     h->bmp[id].bg = bg;
+    if (npal > 0) memcpy(h->bmp[id].pal, pal, (size_t)npal * sizeof(uint32_t));
     h->bmp[id].bits = (uint8_t *)malloc((size_t)(stride * hgt));
     if (!h->bmp[id].bits) { memset(&h->bmp[id], 0, sizeof(GdiBmp)); RETW(0); return 1; }
     /* A DIB stores its rows bottom up; the Win 1 bitmaps store them top down. */
@@ -1745,6 +1829,29 @@ static int api_LoadBitmap(Hlew *h, uint16_t *args) {
     RETW((uint16_t)(0x6000 + id));
     return 1;
 }
+
+/* GetObject: a program asks for the size of a bitmap before it draws it. */
+static int api_GetObject(Hlew *h, uint16_t *args) {
+    uint16_t obj = (uint16_t)args[0];
+    int cb = W(1);
+    uint16_t seg = PSEG(2), off = OFF(2);
+    const GdiBmp *b = NULL;
+    if (obj >= 0x6000 && obj < 0x6040) b = &h->bmp[obj - 0x6000];
+    if (!b || !b->bits) { RETW(0); return 1; }
+    if (cb < 14) { RETW(0); return 1; }
+    /* BITMAP in Windows 3.1 is 14 bytes: type, width, height, width bytes,
+     * planes, bits per pixel, then the far pointer to the bits. */
+    mem_w16(h, seg, off, 0);
+    mem_w16(h, seg, (uint16_t)(off + 2), (uint16_t)b->w);
+    mem_w16(h, seg, (uint16_t)(off + 4), (uint16_t)b->h);
+    mem_w16(h, seg, (uint16_t)(off + 6), (uint16_t)b->stride);
+    mem_w8(h, seg, (uint16_t)(off + 8), 1);
+    mem_w8(h, seg, (uint16_t)(off + 9), (uint8_t)b->bpp);
+    mem_w32(h, seg, (uint16_t)(off + 10), 0);
+    RETW(14);
+    return 1;
+}
+
 
 /* Polygon(hdc, lpPoints, nCount): a closed filled shape. The candles of the
  * Cake sample are polygons inside a small bitmap. */
@@ -1951,6 +2058,10 @@ static const WinApi win16_api[] = {
     {"WaitEvent", 2, api_WaitEvent},
     {"LocalAlloc", 4, api_LocalAlloc},
     {"LocalFree", 2, api_LocalFree},
+    {"LocalReAlloc", 6, api_LocalReAlloc},
+    {"GlobalReAlloc", 8, api_GlobalReAlloc},
+    {"GlobalHandle", 2, api_GlobalHandle},
+    {"FreeProcInstance", 2, api_FreeProcInstance},
     {"LockSegment", 2, api_LockSegment},
     {"UnlockSegment", 2, api_UnlockSegment},
     {"GetModuleUsage", 2, api_GetModuleUsage},
@@ -1997,6 +2108,8 @@ static const WinApi win16_api[] = {
     {"InvalidateRect", 8, api_InvalidateRect},
     {"GetClassWord", 4, api_GetClassWord},
     {"SetClassWord", 6, api_SetClassWord},
+    {"GetWindowWord", 4, api_GetWindowWord},
+    {"SetWindowWord", 6, api_SetWindowWord},
     {"ClientToScreen", 6, api_ClientToScreen},
     {"FillRect", 8, api_FillRect},
     {"OffsetRect", 8, api_OffsetRect},
@@ -2047,6 +2160,7 @@ static const WinApi win16_api[] = {
     {"MoveWindow", 12, api_MoveWindow},
     {"AdjustWindowRect", 10, api_AdjustWindowRect},
     {"LoadBitmap", 6, api_LoadBitmap},
+    {"GetObject", 8, api_GetObject},
     {NULL, 0, NULL}
 };
 

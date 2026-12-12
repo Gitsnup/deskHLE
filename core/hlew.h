@@ -18,8 +18,12 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define HLEW_SCREEN_W 640
-#define HLEW_SCREEN_H 480
+/* Largest screen the framebuffer can hold. The desktop starts at 640x480 and
+ * grows when a program asks for a bigger window (Solitaire II needs 800x600). */
+#define HLEW_SCREEN_W 800
+#define HLEW_SCREEN_H 600
+#define HLEW_DESKTOP_W 640
+#define HLEW_DESKTOP_H 480
 
 typedef struct Hlew Hlew;
 

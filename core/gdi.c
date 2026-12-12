@@ -29,7 +29,7 @@ static uint32_t *dc_slot(Hlew *h, Dc *dc, int x, int y)
         return (uint32_t *)(void *)(b->bits + (size_t)y * b->stride + (size_t)x * 4);
     }
     if (x < 0 || y < 0 || x >= h->screen_w || y >= h->screen_h) return NULL;
-    return &h->fb[(unsigned)y * HLEW_SCREEN_W + (unsigned)x];
+    return &h->fb[(unsigned)y * (unsigned)h->screen_w + (unsigned)x];
 }
 
 static void px_dc(Hlew *h, Dc *dc, int x, int y, uint32_t color)
@@ -92,7 +92,7 @@ void gdi_fill(Hlew *h, Dc *dc, int x0, int y0, int x1, int y1, uint32_t color)
         return;
     }
     for (y = y0; y < y1; y++) {
-        uint32_t *row = &h->fb[(unsigned)y * HLEW_SCREEN_W];
+        uint32_t *row = &h->fb[(unsigned)y * (unsigned)h->screen_w];
         for (x = x0; x < x1; x++)
             row[x] = 0xFF000000u | color;
     }
@@ -202,9 +202,14 @@ static uint32_t bmp_px(const GdiBmp *bmp, int sx, int sy)
         const uint8_t *q = bmp->bits + (size_t)row * bmp->stride + (sx >> 3);
         return (*q & (0x80u >> (sx & 7))) ? bmp->fg : bmp->bg;
     }
+    case 4: {
+        const uint8_t *q = bmp->bits + (size_t)row * bmp->stride + (sx >> 1);
+        int v = (sx & 1) ? (*q & 0x0F) : (*q >> 4);
+        return bmp->pal[v];
+    }
     case 8:
         p = bmp->bits + (size_t)row * bmp->stride + sx;
-        return ((uint32_t)p[0] << 16) | ((uint32_t)p[0] << 8) | p[0];
+        return bmp->pal[p[0]];
     case 24:
         p = bmp->bits + (size_t)row * bmp->stride + (size_t)sx * 3;
         return ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | p[0];

@@ -357,10 +357,13 @@ void ui_set_window_menu(Hlew *h, Hwnd *w, uint16_t handle) {
 
 static void menu_bar(Hlew *h, Hwnd *w) {
     Menu *m = w->menu_data;
-    int y = w->y + FRAME_W + CAPTION_H;
-    int x = w->x + FRAME_W;
+    int border = (w->style & 0x00C00000u) == 0x00C00000u ? FRAME_W :
+                 ((w->style & 0x00800000u) ? 1 : 0);
+    int y = w->client.top - MENU_H;
+    int x = w->client.left - border;
+    int right = w->client.right + border;
     int i;
-    fill(h, x, y, w->x + w->cx - FRAME_W, y + MENU_H, COL_FRAME);
+    fill(h, x, y, right, y + MENU_H, COL_FRAME);
     for (i = 0; i < m->ntop; i++) {
         int tw = amp_len(m->top[i].text) + 12;
         m->top[i].x = x;
@@ -373,7 +376,7 @@ static void menu_bar(Hlew *h, Hwnd *w) {
         }
         x += tw;
     }
-    hline(h, x, w->x + w->cx - FRAME_W - 1, y + MENU_H - 1, COL_DARK);
+    hline(h, x, right - 1, y + MENU_H - 1, COL_DARK);
 }
 
 static void menu_popup_geom(Hlew *h, Hwnd *w, Menu *m, int *px, int *py, int *pw, int *ph) {
@@ -385,7 +388,7 @@ static void menu_popup_geom(Hlew *h, Hwnd *w, Menu *m, int *px, int *py, int *pw
         hgt += it->text[0] ? 17 : 7;
     }
     *px = m->top[h->menu_top].x - 2;
-    *py = w->y + FRAME_W + CAPTION_H + MENU_H;
+    *py = w->client.top;
     *pw = wid;
     *ph = hgt;
 }
@@ -480,7 +483,7 @@ int ui_menu_click(Hlew *h, int x, int y, int buttons) {
         Hwnd *w = &h->win[i];
         int bar_y, j;
         if (!w->visible || !w->menu_data) continue;
-        bar_y = w->y + FRAME_W + CAPTION_H;
+        bar_y = w->client.top - MENU_H;
         if (y < bar_y || y >= bar_y + MENU_H) continue;
         for (j = 0; j < w->menu_data->ntop; j++) {
             int tx = w->menu_data->top[j].x;
@@ -740,6 +743,9 @@ void ui_compose(Hlew *h) {
             if (w->menu_data) menu_bar(h, w);
         } else if (w->style & 0x00800000u) {
             draw_frame(h, w);
+            if (w->menu_data) menu_bar(h, w);
+        } else if (w->menu_data) {
+            menu_bar(h, w);
         }
     }
     if (h->mbox_active) draw_message(h);
