@@ -8,8 +8,12 @@
  */
 #include "hlew_int.h"
 #include <ctype.h>
-#include <dirent.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <dirent.h>
+#endif
 
 void hlew_set_file_root(Hlew *h, const char *dir) {
     if (!h || !dir) return;
@@ -29,6 +33,42 @@ static void to_slash(char *s) {
     for (; *s; s++) if (*s == '\\') *s = '/';
 }
 
+/* Look in dir for a name that differs from base only in case. Returns 1 and
+ * the full path when found. Windows has no dirent.h, so it uses _findfirst. */
+static int find_ci(const char *dir, const char *base, char *out, size_t cap) {
+    const char *d = dir[0] ? dir : ".";
+#ifdef _WIN32
+    struct _finddata_t fd;
+    intptr_t h;
+    char pattern[1024];
+    snprintf(pattern, sizeof(pattern), "%s/*", d);
+    h = _findfirst(pattern, &fd);
+    if (h == -1) return 0;
+    do {
+        if (ci_equal(fd.name, base)) {
+            snprintf(out, cap, "%s/%s", d, fd.name);
+            _findclose(h);
+            return 1;
+        }
+    } while (_findnext(h, &fd) == 0);
+    _findclose(h);
+    return 0;
+#else
+    DIR *dp = opendir(d);
+    struct dirent *e;
+    if (!dp) return 0;
+    while ((e = readdir(dp)) != NULL) {
+        if (ci_equal(e->d_name, base)) {
+            snprintf(out, cap, "%s/%s", d, e->d_name);
+            closedir(dp);
+            return 1;
+        }
+    }
+    closedir(dp);
+    return 0;
+#endif
+}
+
 /* Build the host path. Returns 1 when the file exists, 0 when it does not.
  * For a create call the caller passes must_exist = 0 and gets the plain
  * path even when the file is new. */
@@ -37,8 +77,6 @@ static int resolve(Hlew *h, const char *path, char *out, size_t cap, int must_ex
     char dir[512], base[512];
     char *slash;
     FILE *f;
-    DIR *d;
-    struct dirent *e;
 
     snprintf(p, sizeof(p), "%s", path);
     to_slash(p);
@@ -61,17 +99,7 @@ static int resolve(Hlew *h, const char *path, char *out, size_t cap, int must_ex
         snprintf(base, sizeof(base), "%s", dir);
         snprintf(dir, sizeof(dir), ".");
     }
-    d = opendir(dir[0] ? dir : ".");
-    if (!d) return 0;
-    while ((e = readdir(d)) != NULL) {
-        if (ci_equal(e->d_name, base)) {
-            snprintf(out, cap, "%s/%s", dir[0] ? dir : ".", e->d_name);
-            closedir(d);
-            return 1;
-        }
-    }
-    closedir(d);
-    return 0;
+    return find_ci(dir, base, out, cap);
 }
 
 static int alloc_file(Hlew *h, FILE *fp) {

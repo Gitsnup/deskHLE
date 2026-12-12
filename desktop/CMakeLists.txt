@@ -17,6 +17,8 @@ if(MSVC)
     target_compile_options(deskhle PRIVATE /W3)
 else()
     target_compile_options(deskhle PRIVATE -O2 -Wall -Wextra)
+    # The x87 code uses sin, sqrt, pow and friends from the maths library.
+    target_link_libraries(deskhle PRIVATE m)
 endif()
 
 install(TARGETS deskhle RUNTIME DESTINATION bin)

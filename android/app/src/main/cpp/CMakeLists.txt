@@ -22,4 +22,5 @@ else()
 endif()
 
 find_library(log-lib log)
-target_link_libraries(deskhle ${log-lib})
+# The x87 code uses sin, sqrt, pow and friends from the maths library.
+target_link_libraries(deskhle ${log-lib} m)

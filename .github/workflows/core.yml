@@ -22,7 +22,7 @@ jobs:
       - name: Build the desktop runner
         run: >-
           gcc -std=c99 -O2 -Wall -Wextra -Werror -I core
-          -o hostrun tools/hostrun.c core/*.c
+          -o hostrun tools/hostrun.c core/*.c -lm
 
       - name: Smoke test
         run: |
