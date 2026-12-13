@@ -990,6 +990,11 @@ void hlew_mouse(Hlew *h, int x, int y, int buttons) {
     if (!h) return;
     h->mouse_x = x;
     h->mouse_y = y;
+    if (h->mac) {               /* the Mac core reads these each run */
+        h->mouse_btn = buttons;
+        h->state = 1;
+        return;
+    }
 
     if (h->mbox_active) {
         if (!(buttons & 1) && (h->mouse_btn & 1)) {
@@ -1062,6 +1067,12 @@ void hlew_mouse(Hlew *h, int x, int y, int buttons) {
 void hlew_key(Hlew *h, int vk, int down) {
     uint16_t target;
     if (!h) return;
+    if (h->mac) {
+        extern void mac_key(Hlew *h, int vk, int down);
+        mac_key(h, vk, down);
+        h->state = 1;
+        return;
+    }
     target = h->hwnd_active;
     if (!target) return;
     ui_post(h, target, down ? 0x0100 : 0x0101, (uint16_t)vk, down ? 1 : 0xC0000001);
