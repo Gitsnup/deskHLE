@@ -8,7 +8,7 @@ def coreFiles = fileTree(dir: "../../core", include: "*.c").files
 def useRealCore = !coreFiles.isEmpty() && !project.hasProperty('stub')
 println "DeskHLE: core sources = ${coreFiles.size()} (real core: ${useRealCore})"
 
-// The release key comes from the environment (see .github/workflows/release.yml),
+// The release key comes from the environment (see .github/workflows/android.yml),
 // so no key or password is ever stored in this repository.
 def releaseKeystore = System.getenv("DESKHLE_KEYSTORE")
 

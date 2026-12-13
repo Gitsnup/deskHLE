@@ -26,6 +26,11 @@ for a window that large.
 - Tested with Solitaire II (`win3_winsol2` from the Internet Archive): the
   screen grows to 800x600, the menu deals a game, the cards draw, and a click
   moves a card.
+- Tested with the Windows 3.1 Palette Test (`MEDLEY_SE160007` from the
+  Internet Archive): it reports a 256 colour display, the Palette menu picks
+  System, Gray, Color or Random colours, and the Cycle menu animates them.
+  Palette entry numbers are kept per pixel, so a palette change recolours the
+  screen without a repaint.
 
 ## Layout
 
@@ -64,8 +69,8 @@ Usage of the desktop runner:
 
 - `core.yml` builds the core and the runner.
 - `desktop.yml` builds the desktop binary for Linux, macOS and Windows.
-- `android.yml` builds the debug APK.
-- `release.yml` builds a signed release APK. The key comes from the repository
-  secrets `DESKHLE_KEYSTORE_BASE64`, `DESKHLE_STORE_PASSWORD`,
+- `android.yml` builds the debug APK, and the signed release APK when you start
+  the workflow by hand. The key comes from the repository secrets
+  `DESKHLE_KEYSTORE_BASE64`, `DESKHLE_STORE_PASSWORD`,
   `DESKHLE_KEY_ALIAS` and `DESKHLE_KEY_PASSWORD`. Make the key with
   `tools/make-keystore.sh`. No key material is kept in the repository.

@@ -1,5 +1,19 @@
 name: Android
 
+# One workflow for both APKs.
+#
+# The debug APK builds on every change to the app or the core.
+#
+# The signed release APK builds on a version tag (v*) or when started by hand.
+# Its signing key comes from the repository secrets:
+#   DESKHLE_KEYSTORE_BASE64  - the .jks file, base64 encoded
+#   DESKHLE_STORE_PASSWORD   - the keystore password
+#   DESKHLE_KEY_ALIAS        - the key alias
+#   DESKHLE_KEY_PASSWORD     - the key password
+# Make the key with tools/make-keystore.sh. When the secrets are missing the
+# release job makes a throwaway key so the build still runs, but an APK signed
+# that way can not update an earlier install.
+
 on:
   push:
     paths:
@@ -12,6 +26,10 @@ on:
       - "core/**"
       - ".github/workflows/android.yml"
   workflow_dispatch:
+
+# A push filter with both paths and tags needs both to match, so a tag alone
+# does not start this workflow. To make a release APK, start the workflow by
+# hand from the Actions page.
 
 jobs:
   apk:
@@ -54,3 +72,65 @@ jobs:
         with:
           name: DeskHLE-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+  signed-apk:
+    name: Build signed APK
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install SDK packages
+        run: |
+          set -e
+          TOOLS="$ANDROID_HOME/cmdline-tools/latest/bin"
+          echo "$TOOLS" >> "$GITHUB_PATH"
+          yes | "$TOOLS/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses > /dev/null || true
+          "$TOOLS/sdkmanager" --sdk_root="$ANDROID_HOME" --install \
+            "platforms;android-34" "build-tools;34.0.0" "ndk;25.2.9519653" "cmake;3.22.1"
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: "8.2"
+
+      - name: Write the keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.DESKHLE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.DESKHLE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.DESKHLE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.DESKHLE_KEY_PASSWORD }}
+        run: |
+          set -e
+          KS="$RUNNER_TEMP/deskhle-release.jks"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+            echo "using the keystore from the repository secrets"
+          else
+            echo "::warning::No DESKHLE_KEYSTORE_BASE64 secret. Making a throwaway key for this build."
+            keytool -genkeypair -keystore "$KS" -storepass "deskhle-ci" -keypass "deskhle-ci" \
+              -alias "deskhle" -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=DeskHLE, O=DeskHLE"
+          fi
+
+      - name: Build signed release
+        working-directory: android
+        env:
+          DESKHLE_KEYSTORE: ${{ runner.temp }}/deskhle-release.jks
+          DESKHLE_STORE_PASSWORD: ${{ secrets.DESKHLE_STORE_PASSWORD || 'deskhle-ci' }}
+          DESKHLE_KEY_ALIAS: ${{ secrets.DESKHLE_KEY_ALIAS || 'deskhle' }}
+          DESKHLE_KEY_PASSWORD: ${{ secrets.DESKHLE_KEY_PASSWORD || 'deskhle-ci' }}
+        run: gradle assembleRelease --no-daemon
+
+      - name: Upload the signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeskHLE-release-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
