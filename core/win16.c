@@ -22,6 +22,11 @@
 #define RETL(v) do { uint32_t r_ = (uint32_t)(v); h->ax = (uint16_t)(r_ & 0xFFFF); h->dx = (uint16_t)(r_ >> 16); } while (0)
 #define RETW(v) do { h->ax = (uint16_t)(v); } while (0)
 
+static void pal_release(uint16_t obj);
+static uint32_t pal_color(uint32_t c);
+static void pal_realize_system(Hlew *h);
+static void sys_pal_setup(void);
+
 /* ------------------------------------------------------------ local heap
  *
  * In Windows 3.x protected mode a local handle is usable directly as a
@@ -125,14 +130,14 @@ static int api_SetBkMode(Hlew *h, uint16_t *args) {
 static int api_SetBkColor(Hlew *h, uint16_t *args) {
     Dc *dc = ui_dc(h, (uint16_t)args[0]);
     uint32_t old = dc ? dc->bk_color : 0;
-    if (dc) dc->bk_color = colorref(DW(1));
+    if (dc) dc->bk_color = pal_color(DW(1));
     RETL(old);
     return 1;
 }
 static int api_SetTextColor(Hlew *h, uint16_t *args) {
     Dc *dc = ui_dc(h, (uint16_t)args[0]);
     uint32_t old = dc ? dc->text_color : 0;
-    if (dc) dc->text_color = colorref(DW(1));
+    if (dc) dc->text_color = pal_color(DW(1));
     RETL(old);
     return 1;
 }
@@ -479,7 +484,7 @@ static int api_CreateSolidBrush(Hlew *h, uint16_t *args) {
     if (id >= 16) { RETW(0); return 1; }
     h->brush_used[id] = 1;
     h->brush_pat[id] = 0;
-    h->brush_color[id] = colorref(DW(0));
+    h->brush_color[id] = pal_color(DW(0));
     RETW((uint16_t)(0x2000 + id));
     return 1;
 }
@@ -488,7 +493,7 @@ static int api_CreatePen(Hlew *h, uint16_t *args) {
     (void)args;
     for (id = 0; id < 16; id++) if (!h->pen_color[id]) break;
     if (id >= 16) { RETW(0); return 1; }
-    h->pen_color[id] = colorref(DW(2));
+    h->pen_color[id] = pal_color(DW(2));
     RETW((uint16_t)(0x4000 + id));
     return 1;
 }
@@ -505,6 +510,7 @@ static int api_DeleteObject(Hlew *h, uint16_t *args) {
     if (obj >= 0x3204 && obj < 0x3208) {
         fonts[obj - 0x3204].used = 0;
     }
+    pal_release(obj);
     if (obj >= 0x2000 && obj < 0x2010) {
         int id = obj - 0x2000;
         if (h->brush_pat[id] > 0 && h->brush_pat[id] <= 16) {
@@ -533,14 +539,223 @@ static int api_GetDeviceCaps(Hlew *h, uint16_t *args) {
     case 18: v = 16; break;
     case 22: v = 4; break;
     case 24: v = 256; break;
+    case 38: v = 0x0101; break;  /* RC_BITBLT and RC_PALETTE: a 256 colour display */
     case 40: v = 36; break;
     case 42: v = 36; break;
     case 44: v = 36; break;
+    case 104: v = 256; break;    /* SIZEPALETTE */
+    case 106: v = 20; break;     /* NUMRESERVED */
+    case 108: v = 8; break;      /* COLORRES: bits per pixel */
     case 88: v = 96; break;
     case 90: v = 96; break;
     default: v = 0; break;
     }
     RETW(v);
+    return 1;
+}
+/* --------------------------------------------------------------- palettes
+ * A palette holds 256 colour entries. The screen here is drawn in true
+ * colour, so a palette does not change the pixels of the desktop, but the
+ * test program reads its entries back and needs them to stay consistent. */
+#define HLEW_PALS 8
+#define HPAL_BASE 0x9000
+typedef struct { int used; int n; uint32_t e[256]; } PalObj;
+static PalObj pals[HLEW_PALS];
+static uint32_t sys_pal[256];
+static int sys_pal_init, sys_pal_use = 1;
+
+static PalObj *pal_find(uint16_t h) {
+    int i = (int)(h - HPAL_BASE);
+    if (h < HPAL_BASE || i >= HLEW_PALS || !pals[i].used) return NULL;
+    return &pals[i];
+}
+/* A colour value may name a palette entry (PALETTEINDEX) instead of an RGB
+ * triple. The entry is looked up in the system palette, which RealizePalette
+ * fills from the program's palette. */
+static uint32_t pal_color(uint32_t c) {
+    if (c & 0x01000000u) return c & 0x01FFFFFFu;  /* keep the index for GDI */
+    return colorref(c);
+}
+/* The colour an index stands for now. GDI calls this for every pixel that was
+ * drawn with PALETTEINDEX. */
+uint32_t pal_index_rgb(Hlew *h, int index) {
+    (void)h;
+    sys_pal_setup();
+    return sys_pal[index & 0xFF];
+}
+/* Recolor the pixels that came from a palette entry, so a palette change shows
+ * without a repaint, as on a 256 colour display. */
+static void pal_remap(Hlew *h) {
+    int i, n = h->screen_w * h->screen_h;
+    for (i = 0; i < n; i++) {
+        if (h->fb_idx[i] != 0xFF)
+            h->fb[i] = 0xFF000000u | (sys_pal[h->fb_idx[i]] & 0x00FFFFFFu);
+    }
+    h->dirty = 1;
+    ui_compose(h);
+}
+static void pal_realize_system(Hlew *h) {
+    int i, k;
+    for (i = 0; i < HLEW_DCS; i++) {
+        Dc *dc = &h->dc[i];
+        PalObj *p;
+        if (!dc->used || !dc->pal) continue;
+        p = pal_find(dc->pal);
+        if (!p) continue;
+        sys_pal_setup();
+        for (k = 0; k < p->n && k < 256; k++) sys_pal[k] = p->e[k];
+        break;
+    }
+}
+static void pal_release(uint16_t obj) {
+    if (obj >= HPAL_BASE && obj < HPAL_BASE + HLEW_PALS)
+        pals[obj - HPAL_BASE].used = 0;
+}
+static void sys_pal_setup(void) {
+    int i;
+    if (sys_pal_init) return;
+    sys_pal_init = 1;
+    for (i = 0; i < 256; i++) {
+        /* The shape of the standard 256 colour palette: a 3-3-2 ramp. */
+        int r = ((i >> 5) & 7) * 255 / 7;
+        int g = ((i >> 2) & 7) * 255 / 7;
+        int b = (i & 3) * 255 / 3;
+        sys_pal[i] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+    }
+}
+static void put_pal_entry(Hlew *h, uint16_t seg, uint16_t off, uint32_t rgb) {
+    mem_w8(h, seg, off, (uint8_t)((rgb >> 16) & 0xFF));
+    mem_w8(h, seg, (uint16_t)(off + 1), (uint8_t)((rgb >> 8) & 0xFF));
+    mem_w8(h, seg, (uint16_t)(off + 2), (uint8_t)(rgb & 0xFF));
+    mem_w8(h, seg, (uint16_t)(off + 3), 0);
+}
+static uint32_t get_pal_entry(Hlew *h, uint16_t seg, uint16_t off) {
+    return ((uint32_t)mem_r8(h, seg, off) << 16) |
+           ((uint32_t)mem_r8(h, seg, (uint16_t)(off + 1)) << 8) |
+           mem_r8(h, seg, (uint16_t)(off + 2));
+}
+
+/* CreatePalette(lpLogPalette): the call keeps the entries for later reads. */
+static int api_CreatePalette(Hlew *h, uint16_t *args) {
+    int n = mem_r16(h, PSEG(0), (uint16_t)(OFF(0) + 2));
+    int i, k;
+    if (n < 0) n = 0;
+    if (n > 256) n = 256;
+    for (i = 0; i < HLEW_PALS; i++) {
+        if (pals[i].used) continue;
+        pals[i].used = 1;
+        pals[i].n = n;
+        for (k = 0; k < n; k++)
+            pals[i].e[k] = get_pal_entry(h, PSEG(0), (uint16_t)(OFF(0) + 4 + k * 4));
+        RETW((uint16_t)(HPAL_BASE + i));
+        return 1;
+    }
+    RETW(0);
+    return 1;
+}
+static int api_GetPaletteEntries(Hlew *h, uint16_t *args) {
+    PalObj *p = pal_find((uint16_t)W(0));
+    int start = W(1), count = W(2), k;
+    if (!p || start < 0 || start >= p->n) { RETW(0); return 1; }
+    if (count > p->n - start) count = p->n - start;
+    for (k = 0; k < count; k++)
+        put_pal_entry(h, PSEG(3), (uint16_t)(OFF(3) + k * 4), p->e[start + k]);
+    RETW((uint16_t)count);
+    return 1;
+}
+static int api_SetPaletteEntries(Hlew *h, uint16_t *args) {
+    PalObj *p = pal_find((uint16_t)W(0));
+    int start = W(1), count = W(2), k;
+    if (!p || start < 0 || start >= p->n) { RETW(0); return 1; }
+    if (count > p->n - start) count = p->n - start;
+    for (k = 0; k < count; k++)
+        p->e[start + k] = get_pal_entry(h, PSEG(3), (uint16_t)(OFF(3) + k * 4));
+    pal_realize_system(h);
+    pal_remap(h);
+    RETW((uint16_t)count);
+    return 1;
+}
+static int api_AnimatePalette(Hlew *h, uint16_t *args) {
+    PalObj *p = pal_find((uint16_t)W(0));
+    int start = W(1), count = W(2), k;
+    if (!p || start < 0 || start >= p->n) { RETW(0); return 1; }
+    if (count > p->n - start) count = p->n - start;
+    for (k = 0; k < count; k++)
+        p->e[start + k] = get_pal_entry(h, PSEG(3), (uint16_t)(OFF(3) + k * 4));
+    pal_realize_system(h);
+    pal_remap(h);
+    RETW(1);
+    return 1;
+}
+static int api_ResizePalette(Hlew *h, uint16_t *args) {
+    PalObj *p = pal_find((uint16_t)W(0));
+    int n = W(1);
+    if (!p) { RETW(0); return 1; }
+    if (n < 0) n = 0;
+    if (n > 256) n = 256;
+    p->n = n;
+    RETW(1);
+    return 1;
+}
+static int api_GetNearestPaletteIndex(Hlew *h, uint16_t *args) {
+    PalObj *p = pal_find((uint16_t)W(0));
+    uint32_t c = DW(1), best = 0xFFFFFFFFu;
+    int i, idx = 0;
+    if (!p || p->n <= 0) { RETW(0); return 1; }
+    for (i = 0; i < p->n; i++) {
+        uint32_t e = p->e[i];
+        uint32_t dr = ((e >> 16) & 0xFF) - ((c >> 16) & 0xFF);
+        uint32_t dg = ((e >> 8) & 0xFF) - ((c >> 8) & 0xFF);
+        uint32_t db = (e & 0xFF) - (c & 0xFF);
+        uint32_t d = dr * dr + dg * dg + db * db;
+        if (d < best) { best = d; idx = i; }
+    }
+    RETW((uint16_t)idx);
+    return 1;
+}
+static int api_SelectPalette(Hlew *h, uint16_t *args) {
+    Dc *dc = ui_dc(h, (uint16_t)W(0));
+    uint16_t old = dc ? dc->pal : 0;
+    if (dc) dc->pal = (uint16_t)W(1);
+    RETW(old);
+    return 1;
+}
+static int api_RealizePalette(Hlew *h, uint16_t *args) {
+    (void)args;
+    pal_realize_system(h);
+    pal_remap(h);
+    RETW(0);
+    return 1;
+}
+/* GetSystemPaletteEntries(hdc, iStart, cEntries, lpEntries). */
+static int api_GetSystemPaletteEntries(Hlew *h, uint16_t *args) {
+    int start = W(1), count = W(2), k;
+    sys_pal_setup();
+    if (start < 0 || start >= 256) { RETW(0); return 1; }
+    if (count > 256 - start) count = 256 - start;
+    for (k = 0; k < count; k++)
+        put_pal_entry(h, PSEG(3), (uint16_t)(OFF(3) + k * 4), sys_pal[start + k]);
+    RETW((uint16_t)count);
+    return 1;
+}
+static int api_SetSystemPaletteUse(Hlew *h, uint16_t *args) {
+    int old = sys_pal_use;
+    (void)h;
+    sys_pal_use = W(1);
+    RETW((uint16_t)old);
+    return 1;
+}
+static int api_GetSystemPaletteUse(Hlew *h, uint16_t *args) {
+    (void)h; (void)args;
+    RETW((uint16_t)sys_pal_use);
+    return 1;
+}
+static int api_UpdateColors(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(0); return 1; }
+static int api_RealizeDefaultPalette(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(0); return 1; }
+
+static int api_SetMapMode(Hlew *h, uint16_t *args) {
+    (void)h; (void)args;
+    RETW(1);                    /* MM_TEXT, the only mode here */
     return 1;
 }
 static int api_GetStockObject(Hlew *h, uint16_t *args) {
@@ -874,6 +1089,58 @@ static int api_OpenFile(Hlew *h, uint16_t *args) {
     return 1;
 }
 
+/* GetVersion: Windows 3.10, the version this emulator reports. Programs
+ * often read it before they create their window. */
+static int api_lstrcpy(Hlew *h, uint16_t *args) {
+    char buf[512];
+    mem_cstr(h, PSEG(2), OFF(2), buf, sizeof(buf));
+    mem_copyin(h, PSEG(0), OFF(0), buf, (size_t)strlen(buf) + 1);
+    RETL(DW(0));
+    return 1;
+}
+/* Yield only gives other tasks a turn; there is one task here. */
+static int api_Yield(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(0); return 1; }
+/* No WIN.INI here, so a private profile string is the caller's default. */
+static int api_GetPrivateProfileString(Hlew *h, uint16_t *args) {
+    char def[256];
+    int cap = W(8), n;
+    mem_cstr(h, PSEG(4), OFF(4), def, sizeof(def));
+    n = (int)strlen(def);
+    if (cap <= 0) { RETW(0); return 1; }
+    if (n > cap - 1) n = cap - 1;
+    mem_copyin(h, PSEG(6), OFF(6), def, (size_t)n);
+    mem_w8(h, PSEG(6), (uint16_t)(OFF(6) + n), 0);
+    RETW((uint16_t)n);
+    return 1;
+}
+static int api_GetVersion(Hlew *h, uint16_t *args) {
+    (void)args;
+    RETW(0x0A03);
+    return 1;
+}
+/* LocalLock returns a pointer to a local block. Our handles are selectors in
+ * the upper part of the 1 MiB space, so the pointer is segment:0. */
+static int api_LocalLock(Hlew *h, uint16_t *args) {
+    (void)h;
+    RETL((uint32_t)(uint16_t)args[0] << 16);
+    return 1;
+}
+static int api_LocalUnlock(Hlew *h, uint16_t *args) {
+    (void)h; (void)args;
+    RETW(0);
+    return 1;
+}
+/* DOS3Call asks DOS with the guest registers. There is no DOS here, so the
+ * call fails with the carry flag set and "invalid function" in AX. */
+static int api_DOS3Call(Hlew *h, uint16_t *args) {
+    (void)args;
+    h->ax = 1;
+    h->cf = 1;
+    return 1;
+}
+static int api_GetDesktopWindow(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(0); return 1; }
+static int api_FatalExit(Hlew *h, uint16_t *args) { (void)h; (void)args; return 1; }
+static int api_FatalAppExit(Hlew *h, uint16_t *args) { (void)h; (void)args; return 1; }
 static int api_GetWinFlags(Hlew *h, uint16_t *args) {
     (void)h; (void)args;
     RETL(0x0001u | 0x0004u);   /* protected mode, 386, no FPU */
@@ -1528,9 +1795,33 @@ static int api_SetMenu(Hlew *h, uint16_t *args) {
     return 1;
 }
 static int api_DrawMenuBar(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(1); return 1; }
-static int api_CheckMenuItem(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(0); return 1; }
-static int api_EnableMenuItem(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(0); return 1; }
+static int api_CheckMenuItem(Hlew *h, uint16_t *args) {
+    Menu *m = ui_menu(h, (uint16_t)args[0]);
+    RETW(ui_menu_check_item(h, m, (uint16_t)args[1], (uint16_t)args[2]));
+    return 1;
+}
+static int api_EnableMenuItem(Hlew *h, uint16_t *args) {
+    Menu *m = ui_menu(h, (uint16_t)args[0]);
+    RETW(ui_menu_enable_item(h, m, (uint16_t)args[1], (uint16_t)args[2]));
+    return 1;
+}
 static int api_WinHelp(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(0); return 1; }
+/* ShellAbout: the About box of the Windows 3.1 applets. */
+static int api_ShellAbout(Hlew *h, uint16_t *args) {
+    char app[128], extra[256], text[512], cap[160];
+    app[0] = 0;
+    extra[0] = 0;
+    if (PSEG(1)) mem_cstr(h, PSEG(1), OFF(1), app, sizeof(app));
+    if (PSEG(3)) mem_cstr(h, PSEG(3), OFF(3), extra, sizeof(extra));
+    if (!app[0]) snprintf(app, sizeof(app), "%s", h->module_name);
+    snprintf(cap, sizeof(cap), "About %s", app);
+    if (extra[0]) snprintf(text, sizeof(text), "%s\n\n%s", app, extra);
+    else snprintf(text, sizeof(text), "%s", app);
+    win16_log(h, "ShellAbout '%s'", app);
+    ui_show_message(h, text, cap);
+    RETW(1);
+    return 1;
+}
 /* Dialog templates in this format start with the style, then the control
  * count, the rectangle in dialog units and three zero terminated strings:
  * menu, class and caption. The items that follow vary between resource
@@ -1553,25 +1844,35 @@ static void dialog_text(const uint8_t *r, int len, char *title, int tcap,
                         char *body, int bcap) {
     int p = 5;                  /* style dword, control count byte */
     int b = 0, nctl, i;
+    uint32_t style = (uint32_t)r[0] | ((uint32_t)r[1] << 8) |
+                     ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
     nctl = r[4];
     p += 8;                     /* x, y, cx, cy */
     p = dialog_str(r, len, p, NULL, 0);     /* menu */
     p = dialog_str(r, len, p, NULL, 0);     /* class */
     p = dialog_str(r, len, p, title, tcap);
+    if (style & 0x0040) {       /* DS_SETFONT: point size and face name */
+        p += 2;
+        p = dialog_str(r, len, p, NULL, 0);
+    }
     body[0] = 0;
-    /* A Win 1 control is x, y, cx, cy, id, style dword, one class byte, text,
-     * then the length of its creation data. The style comes after the id, not
-     * before the position as in the later format. */
+    /* A control is x, y, cx, cy, id, style dword, one class byte, text, then
+     * the length of its creation data. */
     for (i = 0; i < nctl && p + 15 <= len; i++) {
         char txt[128];
         int cls;
+        uint32_t istyle;
         p += 14;                /* x, y, cx, cy, id, style */
+        istyle = (uint32_t)r[p - 4] | ((uint32_t)r[p - 3] << 8) |
+                 ((uint32_t)r[p - 2] << 16) | ((uint32_t)r[p - 1] << 24);
         cls = r[p];
         if (cls >= 0x80) p += 1;                /* class ordinal */
         else p = dialog_str(r, len, p, NULL, 0); /* class name */
         p = dialog_str(r, len, p, txt, sizeof(txt));
         p += 1;                 /* one byte of creation data length */
-        if (cls != 0x80 && txt[0] && b + (int)strlen(txt) + 2 < bcap)
+        /* Skip buttons and the icon: their text is not a line of the box. */
+        if (cls != 0x80 && (istyle & 0x1F) != 3 && txt[0] &&
+            b + (int)strlen(txt) + 2 < bcap)
             b += snprintf(body + b, (size_t)(bcap - b), "%s\n", txt);
     }
     if (b) body[b - 1] = 0;
@@ -1606,6 +1907,9 @@ static int api_EndDialog(Hlew *h, uint16_t *args) {
     return 1;
 }
 static int api_GetFocus(Hlew *h, uint16_t *args) { (void)args; RETW(h->hwnd_active); return 1; }
+/* FindWindow: the PALS test only looks for another copy of itself. None
+ * exists here, so the answer is "no window". */
+static int api_FindWindow(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(0); return 1; }
 static int api_GetActiveWindow(Hlew *h, uint16_t *args) { (void)args; RETW(h->hwnd_active); return 1; }
 static int api_EnableWindow(Hlew *h, uint16_t *args) { (void)h; (void)args; RETW(1); return 1; }
 static int api_SendMessage(Hlew *h, uint16_t *args) {
@@ -1853,6 +2157,75 @@ static int api_GetObject(Hlew *h, uint16_t *args) {
 }
 
 
+/* _wsprintf(lpOut, lpFmt, ...): a C convention call. The caller pops the
+ * arguments, so api_dispatch gives every stack word to this handler. The
+ * format string and its arguments live in the guest data segment. */
+static int api_wsprintf(Hlew *h, uint16_t *args) {
+    char fmt[256], out[512];
+    int outlen = 0, k = 4, i;
+    const char *p;
+
+    mem_cstr(h, (uint16_t)args[3], (uint16_t)args[2], fmt, sizeof(fmt));
+    for (p = fmt; *p && outlen < (int)sizeof(out) - 1; p++) {
+        int left = 0, zero = 0, width = 0, lng = 0, tn = 0;
+        char tmp[64];
+        if (*p != '%') { out[outlen++] = *p; continue; }
+        p++;
+        while (*p == '-' || *p == '0') { if (*p == '-') left = 1; else zero = 1; p++; }
+        while (*p >= '0' && *p <= '9') { width = width * 10 + (*p - '0'); p++; }
+        if (*p == 'l') { lng = 1; p++; }
+        switch (*p) {
+        case '%': tmp[tn++] = '%'; break;
+        case 'c': tmp[tn++] = (char)(args[k++] & 0xFF); break;
+        case 's': {
+            char s[200];
+            mem_cstr(h, (uint16_t)args[k + 1], (uint16_t)args[k], s, sizeof(s));
+            k += 2;
+            for (i = 0; s[i] && tn < (int)sizeof(tmp) - 1; i++) tmp[tn++] = s[i];
+            break;
+        }
+        case 'd': case 'i': {
+            int32_t v = lng ? (int32_t)(args[k] | ((uint32_t)args[k + 1] << 16))
+                            : (int32_t)(int16_t)args[k];
+            k += lng ? 2 : 1;
+            if (lng) tn = snprintf(tmp, sizeof(tmp), "%ld", (long)v);
+            else tn = snprintf(tmp, sizeof(tmp), "%d", (int)v);
+            break;
+        }
+        case 'u': case 'x': case 'X': {
+            uint32_t v = lng ? (args[k] | ((uint32_t)args[k + 1] << 16)) : (uint16_t)args[k];
+            k += lng ? 2 : 1;
+            if (*p == 'u') {
+                if (lng) tn = snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)v);
+                else tn = snprintf(tmp, sizeof(tmp), "%u", (unsigned)v);
+            } else if (*p == 'x') {
+                if (lng) tn = snprintf(tmp, sizeof(tmp), "%lx", (unsigned long)v);
+                else tn = snprintf(tmp, sizeof(tmp), "%x", (unsigned)v);
+            } else {
+                if (lng) tn = snprintf(tmp, sizeof(tmp), "%lX", (unsigned long)v);
+                else tn = snprintf(tmp, sizeof(tmp), "%X", (unsigned)v);
+            }
+            break;
+        }
+        default:
+            tmp[tn++] = '%';
+            if (*p) tmp[tn++] = *p;
+            break;
+        }
+        for (i = tn; i < width && outlen < (int)sizeof(out) - 1; i++) {
+            if (left) break;
+            out[outlen++] = (char)(zero ? '0' : ' ');
+        }
+        for (i = 0; i < tn && outlen < (int)sizeof(out) - 1; i++) out[outlen++] = tmp[i];
+        for (i = tn; left && i < width && outlen < (int)sizeof(out) - 1; i++) out[outlen++] = ' ';
+        if (!*p) break;
+    }
+    out[outlen] = 0;
+    mem_copyin(h, (uint16_t)args[1], (uint16_t)args[0], out, outlen + 1);
+    RETW((uint16_t)outlen);
+    return 1;
+}
+
 /* Polygon(hdc, lpPoints, nCount): a closed filled shape. The candles of the
  * Cake sample are polygons inside a small bitmap. */
 static int api_Polygon(Hlew *h, uint16_t *args) {
@@ -1997,7 +2370,7 @@ static int api_SetPixel(Hlew *h, uint16_t *args) {
     uint32_t old = 0xFFFFFFu;
     if (dc) {
         old = gdi_dc_px(h, dc, SP(1), SP(2));
-        gdi_dc_put(h, dc, SP(1), SP(2), colorref(DW(3)));
+        gdi_dc_put(h, dc, SP(1), SP(2), pal_color(DW(3)));
     }
     RETL(old);
     return 1;
@@ -2049,6 +2422,18 @@ static const WinApi win16_api[] = {
     {"DeleteDC", 2, api_DeleteDC},
     {"BitBlt", 20, api_BitBlt},
     {"GetNearestColor", 6, api_GetNearestColor},
+    {"SetMapMode", 4, api_SetMapMode},
+    {"CreatePalette", 4, api_CreatePalette},
+    {"GetPaletteEntries", 10, api_GetPaletteEntries},
+    {"SetPaletteEntries", 10, api_SetPaletteEntries},
+    {"AnimatePalette", 10, api_AnimatePalette},
+    {"ResizePalette", 4, api_ResizePalette},
+    {"GetNearestPaletteIndex", 6, api_GetNearestPaletteIndex},
+    {"GetSystemPaletteEntries", 10, api_GetSystemPaletteEntries},
+    {"SetSystemPaletteUse", 4, api_SetSystemPaletteUse},
+    {"GetSystemPaletteUse", 2, api_GetSystemPaletteUse},
+    {"UpdateColors", 2, api_UpdateColors},
+    {"RealizeDefaultPalette", 2, api_RealizeDefaultPalette},
     {"Polygon", 8, api_Polygon},
     {"CreateFont", 30, api_CreateFont},
     {"SetPixel", 8, api_SetPixel},
@@ -2085,6 +2470,16 @@ static const WinApi win16_api[] = {
     {"GlobalUnlock", 2, api_GlobalUnlock},
     {"GlobalSize", 2, api_GlobalSize},
     {"GlobalFree", 2, api_GlobalFree},
+    {"GetVersion", 0, api_GetVersion},
+    {"lstrcpy", 8, api_lstrcpy},
+    {"Yield", 0, api_Yield},
+    {"GetPrivateProfileString", 18, api_GetPrivateProfileString},
+    {"LocalLock", 2, api_LocalLock},
+    {"LocalUnlock", 2, api_LocalUnlock},
+    {"DOS3Call", 0, api_DOS3Call},
+    {"GetDesktopWindow", 0, api_GetDesktopWindow},
+    {"FatalExit", 2, api_FatalExit},
+    {"FatalAppExit", 4, api_FatalAppExit},
     {"GetPrivateProfileInt", 14, api_GetPrivateProfileInt},
     {"GetProfileInt", 10, api_GetProfileInt},
     {"GetProfileString", 18, api_GetProfileString},
@@ -2123,6 +2518,10 @@ static const WinApi win16_api[] = {
     {"ReleaseCapture", 0, api_ReleaseCapture},
     {"SetFocus", 2, api_SetFocus},
     {"GetFocus", 0, api_GetFocus},
+    {"FindWindow", 8, api_FindWindow},
+    {"_wsprintf", -1, api_wsprintf},
+    {"SelectPalette", 6, api_SelectPalette},
+    {"RealizePalette", 2, api_RealizePalette},
     {"GetActiveWindow", 0, api_GetActiveWindow},
     {"EnableWindow", 4, api_EnableWindow},
     {"SendMessage", 10, api_SendMessage},
@@ -2213,6 +2612,12 @@ const WinApi *win16_lookup(const char *module, int ordinal) {
     if (module && (module[0] == 'W' || module[0] == 'w') && ordinal == 1) {
         static const WinApi win87em = {"WIN87EM.1", 0, api_Win87em};
         return &win87em;
+    }
+    if (module && (module[0] == 'S' || module[0] == 's') &&
+        (module[1] == 'H' || module[1] == 'h') &&
+        (module[2] == 'E' || module[2] == 'e') && ordinal == 22) {
+        static const WinApi shellabout = {"ShellAbout", 12, api_ShellAbout};
+        return &shellabout;
     }
     name = win16_name_for(module, ordinal);
     if (!name) return NULL;

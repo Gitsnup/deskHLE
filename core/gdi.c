@@ -32,11 +32,30 @@ static uint32_t *dc_slot(Hlew *h, Dc *dc, int x, int y)
     return &h->fb[(unsigned)y * (unsigned)h->screen_w + (unsigned)x];
 }
 
+/* A colour with bit 24 set names a palette entry. The screen keeps the entry
+ * number of each pixel, so a palette change can recolor it in place. */
+static void screen_put(Hlew *h, int off, uint32_t color)
+{
+    if (color & 0x01000000u) {
+        int idx = (int)(color & 0xFFu);
+        h->fb_idx[off] = (uint8_t)idx;
+        h->fb[off] = 0xFF000000u | (pal_index_rgb(h, idx) & 0x00FFFFFFu);
+    } else {
+        h->fb_idx[off] = 0xFF;
+        h->fb[off] = 0xFF000000u | (color & 0x00FFFFFFu);
+    }
+}
+
 static void px_dc(Hlew *h, Dc *dc, int x, int y, uint32_t color)
 {
     uint32_t *p = dc_slot(h, dc, x, y);
     if (p == NULL) return;
-    *p = 0xFF000000u | (color & 0x00FFFFFFu);
+    if (dc->bmp > 0) {
+        if (color & 0x01000000u) color = pal_index_rgb(h, (int)(color & 0xFFu));
+        *p = 0xFF000000u | (color & 0x00FFFFFFu);
+    } else {
+        screen_put(h, (int)(p - h->fb), color);
+    }
     h->dirty = 1;
 }
 
@@ -85,16 +104,15 @@ void gdi_fill(Hlew *h, Dc *dc, int x0, int y0, int x1, int y1, uint32_t color)
     if (x1 > r) x1 = r;
     if (y1 > b) y1 = b;
     if (x0 >= x1 || y0 >= y1) return;
-    color &= 0x00FFFFFFu;
     if (dc->bmp > 0) {
         for (y = y0; y < y1; y++)
             for (x = x0; x < x1; x++) px_dc(h, dc, x, y, color);
         return;
     }
     for (y = y0; y < y1; y++) {
-        uint32_t *row = &h->fb[(unsigned)y * (unsigned)h->screen_w];
+        int off = (int)((unsigned)y * (unsigned)h->screen_w);
         for (x = x0; x < x1; x++)
-            row[x] = 0xFF000000u | color;
+            screen_put(h, off + x, color);
     }
     h->dirty = 1;
 }

@@ -38,23 +38,22 @@ typedef struct {
     char name[24];
 } NeRes;
 
-/* A menu resource, flattened for drawing and hit testing. */
+/* A menu resource. Items form a tree: the children of the root node are the
+ * bar titles, and a child list under an item is its submenu. */
 typedef struct {
     uint16_t id;
     uint16_t flags;     /* MF_* flags of the item */
     char text[48];
+    int first;          /* first child item, -1 = none */
+    int next;           /* next item at the same level, -1 = none */
+    int x, w;           /* bar geometry, screen space */
 } MenuItem;
 
 typedef struct {
     int used;
-    int ntop;
-    struct {
-        char text[32];
-        int first, count;
-        int x, w;       /* bar geometry, screen space */
-    } top[8];
-    MenuItem item[96];
-    int nitems;
+    int root;           /* node whose children are the bar titles */
+    int nnodes;
+    MenuItem node[128];
 } Menu;
 
 typedef struct {
@@ -94,6 +93,7 @@ typedef struct {
     uint32_t text_color, bk_color;
     int bk_mode;
     uint16_t pen, brush, font;
+    uint16_t pal;       /* palette selected into this DC, 0 = none */
     uint32_t pen_color;
     uint32_t brush_color;
     int pat;            /* pattern bitmap index, 0 = solid */
@@ -187,6 +187,7 @@ struct Hlew {
     /* screen */
     int screen_w, screen_h;
     uint32_t fb[HLEW_SCREEN_W * HLEW_SCREEN_H];
+    uint8_t fb_idx[HLEW_SCREEN_W * HLEW_SCREEN_H];   /* 0xFF = direct colour */
     int dirty;
     int clear_desktop;          /* desktop must be repainted under the windows */
 
@@ -256,7 +257,9 @@ struct Hlew {
     /* menus */
     Menu menus[4];
     uint16_t menu_hwnd;         /* window whose menu popup is open */
-    int menu_top;               /* open popup index, -1 = none */
+    int menu_top;               /* open bar title index, -1 = none */
+    int menu_depth;             /* number of open popups */
+    int menu_open[4];           /* node of each open popup's parent item */
     int menu_hover;             /* highlighted row in the open popup */
     int menu_swallow_up;        /* a menu press owns the next release */
     int mbox_armed;             /* the box opened under a pressed button */
@@ -303,6 +306,7 @@ void gdi_bmp_draw(Hlew *h, Dc *dc, const GdiBmp *bmp, int x, int y, int w, int h
 void gdi_bmp_fill(GdiBmp *bmp, uint32_t color);
 uint32_t gdi_dc_px(Hlew *h, Dc *dc, int x, int y);
 void gdi_dc_put(Hlew *h, Dc *dc, int x, int y, uint32_t color);
+uint32_t pal_index_rgb(Hlew *h, int index);
 extern const unsigned char hlew_font8x16[96 * 16];
 extern const unsigned char hlew_font8x16_bold[96 * 16];
 
@@ -343,6 +347,9 @@ Menu *ui_menu(Hlew *h, uint16_t handle);
 void ui_set_window_menu(Hlew *h, Hwnd *w, uint16_t handle);
 int ui_menu_click(Hlew *h, int x, int y, int buttons);
 void ui_menu_close(Hlew *h);
+uint16_t ui_menu_check_item(Hlew *h, Menu *m, uint16_t id, uint16_t flags);
+uint16_t ui_menu_enable_item(Hlew *h, Menu *m, uint16_t id, uint16_t flags);
+void ui_repaint_all(Hlew *h);
 
 /* host file I/O (fileio.c) */
 void hlew_set_file_root(Hlew *h, const char *dir);

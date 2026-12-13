@@ -94,6 +94,27 @@ int api_dispatch(Hlew *h) {
     }
     api = h->m.import[idx];
     nargs = api->nargs;
+    if (nargs < 0) {
+        /* A C convention function with a variable argument list. The caller
+         * pops the arguments, so only the return address is removed. Every
+         * word of the frame goes to the handler, which starts at args[0]. */
+        ret_ip = mem_r16(h, h->ss, h->sp);
+        ret_cs = mem_r16(h, h->ss, (uint16_t)(h->sp + 2));
+        for (i = 0; i < MAX_ARGS; i++)
+            args[i] = mem_r16(h, h->ss, (uint16_t)(h->sp + 4 + 2 * i));
+        handled = api->fn(h, args);
+        if (!handled) {
+            h->cs = SEL_THUNK;
+            h->ip = (uint16_t)idx;
+            h->state = 0;
+            h->pending_thunk = (uint16_t)idx;
+            return 0;
+        }
+        h->sp = (uint16_t)(h->sp + 4);
+        h->ip = ret_ip;
+        h->cs = ret_cs;
+        return 1;
+    }
     nwords = nargs / 2;
     if (nwords > MAX_ARGS) nwords = MAX_ARGS;
 

@@ -44,6 +44,7 @@ static int ci_equal(const char *a, const char *b) {
 static void px(Hlew *h, int x, int y, uint32_t c) {
     if (x < 0 || y < 0 || x >= h->screen_w || y >= h->screen_h) return;
     h->fb[y * h->screen_w + x] = c | 0xFF000000u;
+    h->fb_idx[y * h->screen_w + x] = 0xFF;
     h->dirty = 1;
 }
 static void fill(Hlew *h, int x0, int y0, int x1, int y1, uint32_t c) {
@@ -57,7 +58,10 @@ static void fill(Hlew *h, int x0, int y0, int x1, int y1, uint32_t c) {
     c |= 0xFF000000u;
     for (y = y0; y < y1; y++) {
         uint32_t *row = &h->fb[y * h->screen_w];
-        for (x = x0; x < x1; x++) row[x] = c;
+        for (x = x0; x < x1; x++) {
+            row[x] = c;
+            h->fb_idx[y * h->screen_w + x] = 0xFF;
+        }
     }
     h->dirty = 1;
 }
@@ -113,12 +117,17 @@ static void rect3d(Hlew *h, int x0, int y0, int x1, int y1) {
 
 void ui_init(Hlew *h) {
     int i;
-    for (i = 0; i < h->screen_w * h->screen_h; i++) h->fb[i] = COL_DESKTOP | 0xFF000000u;
+    for (i = 0; i < h->screen_w * h->screen_h; i++) {
+        h->fb[i] = COL_DESKTOP | 0xFF000000u;
+        h->fb_idx[i] = 0xFF;
+    }
     h->dirty = 1;
     h->nwin = 0;
     nclasses = 0;
     h->menu_top = -1;
     h->menu_hwnd = 0;
+    h->menu_depth = 0;
+    h->menu_hover = -1;
 }
 
 Hwnd *ui_find(Hlew *h, uint16_t hwnd) {
@@ -217,69 +226,111 @@ static void copy_text(char *dst, size_t cap, const char *src) {
     dst[n] = 0;
 }
 
-static int menu_add_top(Menu *m, const char *text) {
-    int i;
-    if (m->ntop >= 8) return -1;
-    i = m->ntop++;
-    copy_text(m->top[i].text, sizeof(m->top[i].text), text);
-    m->top[i].first = m->nitems;
-    m->top[i].count = 0;
-    m->top[i].x = 0;
-    m->top[i].w = 0;
-    return i;
+#define MF_POPUP     0x0010
+#define MF_END       0x0080
+#define MF_GRAYED    0x0001
+#define MF_DISABLED  0x0002
+#define MF_CHECKED   0x0008
+#define MF_SEPARATOR 0x0800
+
+static int menu_new_node(Menu *m, const char *text, uint16_t id, uint16_t flags) {
+    MenuItem *it;
+    int n;
+    if (m->nnodes >= (int)(sizeof(m->node) / sizeof(m->node[0]))) return -1;
+    n = m->nnodes++;
+    it = &m->node[n];
+    memset(it, 0, sizeof(*it));
+    it->id = id;
+    it->flags = (uint16_t)(flags & (uint16_t)~(MF_POPUP | MF_END));
+    it->first = -1;
+    it->next = -1;
+    copy_text(it->text, sizeof(it->text), text);
+    return n;
 }
 
-static void menu_add_item(Menu *m, int top, uint16_t id, uint16_t flags, const char *text) {
-    if (top < 0 || top >= m->ntop || m->nitems >= 96) return;
-    m->item[m->nitems].id = id;
-    m->item[m->nitems].flags = flags;
-    copy_text(m->item[m->nitems].text, sizeof(m->item[m->nitems].text), text);
-    {   /* a tab separates the accelerator; the font has no tab glyph */
-        char *t = m->item[m->nitems].text;
-        for (; *t; t++) if (*t == '\t') *t = ' ';
+static void menu_append(Menu *m, int parent, int child) {
+    int c;
+    if (parent < 0 || child < 0) return;
+    if (m->node[parent].first < 0) { m->node[parent].first = child; return; }
+    c = m->node[parent].first;
+    while (m->node[c].next >= 0) c = m->node[c].next;
+    m->node[c].next = child;
+}
+
+static int menu_count(Menu *m, int parent) {
+    int c, n = 0;
+    for (c = m->node[parent].first; c >= 0; c = m->node[c].next) n++;
+    return n;
+}
+
+static int menu_nth(Menu *m, int parent, int n) {
+    int c;
+    for (c = m->node[parent].first; c >= 0; c = m->node[c].next)
+        if (n-- == 0) return c;
+    return -1;
+}
+
+static int menu_row_h(const MenuItem *it) { return it->text[0] ? 17 : 7; }
+
+/* A menu string can hold a right-aligned part after '\b' (an accelerator). */
+static void menu_split(const char *src, char *left, char *right, int cap) {
+    int i = 0, n = 0, r = 0;
+    while (src[i] && src[i] != '\b' && src[i] != '\t') {
+        if (n < cap - 1) left[n++] = src[i];
+        i++;
     }
-    m->nitems++;
-    m->top[top].count++;
+    while (n > 0 && left[n - 1] == ' ') n--;
+    left[n] = 0;
+    right[0] = 0;
+    if (src[i]) {
+        i++;
+        while (src[i] == ' ') i++;
+        while (src[i] && r < cap - 1) right[r++] = src[i++];
+        right[r] = 0;
+    }
 }
 
 /* Each item is [flags word][id word][text]; a popup may hold the offset of its
  * own list, or the list may follow the title directly (old resource
  * compilers wrote it that way). MF_END closes the list of one popup. */
-static int menu_parse(Hlew *h, Menu *m, const uint8_t *r, int len, int p, int top, int depth) {
+static int menu_parse(Hlew *h, Menu *m, const uint8_t *r, int len, int p, int parent, int depth) {
     int guard = 0;
     (void)h;
-    if (depth > 2) return len;
+    if (depth > 3) return len;
     while (p + 2 <= len && guard++ < 128) {
         uint16_t flags = (uint16_t)(r[p] | (r[p + 1] << 8));
         char text[48];
         p += 2;
-        if (flags & 0x0010) {            /* popup */
-            int off = -1, t;
+        if (flags & MF_POPUP) {
+            int off = -1, node;
             if (p + 2 <= len) {
                 int v = r[p] | (r[p + 1] << 8);
                 if (v >= 6 && v + 4 <= len) off = v;
             }
             if (off >= 0) p += 2;
             p = menu_str(r, len, p, text, sizeof(text));
-            t = (top >= 0) ? top : menu_add_top(m, text);
-            if (t < 0) return len;
+            node = menu_new_node(m, text, 0, flags);
+            if (node < 0) return len;
+            menu_append(m, parent, node);
             if (off >= 0) {
                 int np = off;
                 if (np + 4 <= len && r[np] == 0 && r[np + 1] == 0 &&
                     r[np + 2] == 0 && r[np + 3] == 0) np += 4;
-                p = menu_parse(h, m, r, len, np, t, depth + 1);
+                p = menu_parse(h, m, r, len, np, node, depth + 1);
             } else {
-                p = menu_parse(h, m, r, len, p, t, depth + 1);
+                p = menu_parse(h, m, r, len, p, node, depth + 1);
             }
         } else {
-            int id;
+            int id, node;
             if (p + 2 > len) return len;
             id = r[p] | (r[p + 1] << 8);
             p += 2;
             p = menu_str(r, len, p, text, sizeof(text));
-            menu_add_item(m, top, (uint16_t)id, flags, text);
+            node = menu_new_node(m, text, (uint16_t)id, flags);
+            if (node < 0) return len;
+            menu_append(m, parent, node);
         }
-        if (flags & 0x0080) return p;    /* MF_END */
+        if (flags & MF_END) return p;
     }
     return p;
 }
@@ -294,21 +345,26 @@ static int menu_parse_compact(Hlew *h, Menu *m, const uint8_t *r, int len) {
     while (p + 1 < len) {
         int flags = r[p++];
         char text[48];
-        if (flags & 0x10) {
+        if (flags & MF_POPUP) {
+            int node;
             p = menu_str(r, len, p, text, sizeof(text));
-            top = menu_add_top(m, text);
+            node = menu_new_node(m, text, 0, (uint16_t)flags);
+            menu_append(m, m->root, node);
+            top = node;
             continue;
         }
         if (p + 2 > len) break;
         {
             int id = r[p] | (r[p + 1] << 8);
+            int node;
             p += 2;
             p = menu_str(r, len, p, text, sizeof(text));
-            menu_add_item(m, top, (uint16_t)id, (uint16_t)(flags & 0x08 ? 0x0008 : 0), text);
+            node = menu_new_node(m, text, (uint16_t)id, (uint16_t)flags);
+            menu_append(m, top, node);
         }
-        if (flags & 0x80) {
+        if (flags & MF_END) {
             /* MF_END closes this popup; the menu ends unless a popup follows */
-            if (p >= len || !(r[p] & 0x10)) return p;
+            if (p >= len || !(r[p] & MF_POPUP)) return p;
         }
     }
     return p;
@@ -327,13 +383,15 @@ uint16_t ui_load_menu(Hlew *h, int name_id, const char *name) {
     m = &h->menus[i];
     memset(m, 0, sizeof(*m));
     m->used = 1;
+    m->root = menu_new_node(m, "", 0, 0);
+    if (m->root < 0) { m->used = 0; return 0; }
     if (r[0] || r[1]) menu_parse_compact(h, m, r, len);
-    else menu_parse(h, m, r, len, 4, -1, 0);
-    if (!m->ntop) {
+    else menu_parse(h, m, r, len, 4, m->root, 0);
+    if (!menu_count(m, m->root)) {
         m->used = 0;
         return 0;
     }
-    win16_log(h, "LoadMenu -> %d popups", m->ntop);
+    win16_log(h, "LoadMenu -> %d popups", menu_count(m, m->root));
     return (uint16_t)(0x5000 + i);
 }
 
@@ -343,6 +401,45 @@ Menu *ui_menu(Hlew *h, uint16_t handle) {
     i = handle - 0x5000;
     if (i >= (int)(sizeof(h->menus) / sizeof(h->menus[0]))) return NULL;
     return h->menus[i].used ? &h->menus[i] : NULL;
+}
+
+static int menu_find_id(Menu *m, int parent, uint16_t id) {
+    int c;
+    for (c = m->node[parent].first; c >= 0; c = m->node[c].next) {
+        int r;
+        if (m->node[c].id == id) return c;
+        r = menu_find_id(m, c, id);
+        if (r >= 0) return r;
+    }
+    return -1;
+}
+
+uint16_t ui_menu_check_item(Hlew *h, Menu *m, uint16_t id, uint16_t flags) {
+    int n;
+    uint16_t old;
+    if (!m) return 0;
+    n = menu_find_id(m, m->root, id);
+    if (n < 0) return 0;
+    old = (uint16_t)(m->node[n].flags & (MF_CHECKED | MF_GRAYED | MF_DISABLED));
+    if (flags & MF_CHECKED) m->node[n].flags |= MF_CHECKED;
+    else m->node[n].flags &= (uint16_t)~MF_CHECKED;
+    ui_compose(h);
+    return old;
+}
+
+uint16_t ui_menu_enable_item(Hlew *h, Menu *m, uint16_t id, uint16_t flags) {
+    int n;
+    uint16_t old;
+    if (!m) return 0;
+    n = menu_find_id(m, m->root, id);
+    if (n < 0) return 0;
+    old = (uint16_t)(m->node[n].flags & (MF_GRAYED | MF_DISABLED));
+    if (flags & (MF_GRAYED | MF_DISABLED))
+        m->node[n].flags |= (uint16_t)(flags & (MF_GRAYED | MF_DISABLED));
+    else
+        m->node[n].flags &= (uint16_t)~(MF_GRAYED | MF_DISABLED);
+    ui_compose(h);
+    return old;
 }
 
 void ui_set_window_menu(Hlew *h, Hwnd *w, uint16_t handle) {
@@ -362,77 +459,155 @@ static void menu_bar(Hlew *h, Hwnd *w) {
     int y = w->client.top - MENU_H;
     int x = w->client.left - border;
     int right = w->client.right + border;
-    int i;
+    int c, i = 0;
     fill(h, x, y, right, y + MENU_H, COL_FRAME);
-    for (i = 0; i < m->ntop; i++) {
-        int tw = amp_len(m->top[i].text) + 12;
-        m->top[i].x = x;
-        m->top[i].w = tw;
+    for (c = m->node[m->root].first; c >= 0; c = m->node[c].next, i++) {
+        const char *t = m->node[c].text;
+        int tw;
+        if (t[0] == '\b') continue;         /* right-aligned, second pass */
         if (h->menu_hwnd == w->hwnd && h->menu_top == i) {
+            tw = amp_len(t) + 12;
             fill(h, x, y, x + tw, y + MENU_H - 2, COL_TITLE_A);
-            amp_text(h, x + 6, y + 1, m->top[i].text, COL_TITLE_TX);
+            amp_text(h, x + 6, y + 1, t, COL_TITLE_TX);
         } else {
-            amp_text(h, x + 6, y + 1, m->top[i].text, 0x000000u);
+            tw = amp_len(t) + 12;
+            amp_text(h, x + 6, y + 1, t, 0x000000u);
         }
+        m->node[c].x = x;
+        m->node[c].w = tw;
         x += tw;
     }
-    hline(h, x, right - 1, y + MENU_H - 1, COL_DARK);
+    /* An item that starts with '\b' sits at the right end of the bar. */
+    i = 0;
+    for (c = m->node[m->root].first; c >= 0; c = m->node[c].next, i++) {
+        const char *t = m->node[c].text;
+        int tw;
+        if (t[0] != '\b') continue;
+        tw = amp_len(t + 1) + 12;
+        right -= tw;
+        if (h->menu_hwnd == w->hwnd && h->menu_top == i) {
+            fill(h, right, y, right + tw, y + MENU_H - 2, COL_TITLE_A);
+            amp_text(h, right + 6, y + 1, t + 1, COL_TITLE_TX);
+        } else {
+            amp_text(h, right + 6, y + 1, t + 1, 0x000000u);
+        }
+        m->node[c].x = right;
+        m->node[c].w = tw;
+    }
+    hline(h, w->client.left - border, w->client.right + border - 1, y + MENU_H - 1, COL_DARK);
 }
 
-static void menu_popup_geom(Hlew *h, Hwnd *w, Menu *m, int *px, int *py, int *pw, int *ph) {
-    int i, wid = 48, hgt = 4;
-    for (i = 0; i < m->top[h->menu_top].count; i++) {
-        const MenuItem *it = &m->item[m->top[h->menu_top].first + i];
-        int tw = amp_len(it->text) + 40;
-        if (tw > wid) wid = tw;
-        hgt += it->text[0] ? 17 : 7;
+static void menu_popup_metrics(Menu *m, int parent, int *pw, int *ph) {
+    int c, wid = 60, hgt = 4;
+    for (c = m->node[parent].first; c >= 0; c = m->node[c].next) {
+        const MenuItem *it = &m->node[c];
+        if (it->text[0]) {
+            char l[48], r[48];
+            int tw;
+            menu_split(it->text, l, r, sizeof(l));
+            tw = 20 + amp_len(l) + 16;
+            if (r[0]) tw += amp_len(r) + 16;
+            if (it->first >= 0) tw += 12;
+            if (tw > wid) wid = tw;
+            hgt += 17;
+        } else {
+            hgt += 7;
+        }
     }
-    *px = m->top[h->menu_top].x - 2;
-    *py = w->client.top;
     *pw = wid;
     *ph = hgt;
 }
 
-static void menu_popup_draw(Hlew *h) {
-    Hwnd *w = ui_find(h, h->menu_hwnd);
-    Menu *m;
-    int x, y, pw, ph, i, row;
-    if (!w || !w->menu_data) return;
-    if (h->menu_top < 0 || h->menu_top >= w->menu_data->ntop) return;
-    m = w->menu_data;
-    menu_popup_geom(h, w, m, &x, &y, &pw, &ph);
-    if (x + pw > h->screen_w) x = h->screen_w - pw;
-    if (x < 0) x = 0;
+static int menu_item_offset(Menu *m, int parent, int item) {
+    int c, row = 0;
+    for (c = m->node[parent].first; c >= 0 && c != item; c = m->node[c].next)
+        row += menu_row_h(&m->node[c]);
+    return row;
+}
+
+/* Screen rect of the popup at `depth` in the open chain. */
+static void menu_popup_rect(Hlew *h, Hwnd *w, Menu *m, int depth,
+                            int *px, int *py, int *pw, int *ph) {
+    int parent = h->menu_open[depth];
+    menu_popup_metrics(m, parent, pw, ph);
+    if (depth == 0) {
+        int top = menu_nth(m, m->root, h->menu_top);
+        *px = m->node[top].x - 2;
+        *py = w->client.top;
+    } else {
+        int x0, y0, w0, h0, row;
+        menu_popup_rect(h, w, m, depth - 1, &x0, &y0, &w0, &h0);
+        row = y0 + 2 + menu_item_offset(m, h->menu_open[depth - 1], parent);
+        *px = x0 + w0 - 3;
+        *py = row;
+        if (*px + *pw > h->screen_w) *px = x0 - *pw + 3;
+    }
+    /* Keep the popup on the screen, as Windows does, so a long menu stays
+     * usable on a small desktop. */
+    if (*py + *ph > h->screen_h) *py = h->screen_h - *ph;
+    if (*py < 0) *py = 0;
+    if (*px + *pw > h->screen_w) *px = h->screen_w - *pw;
+    if (*px < 0) *px = 0;
+}
+
+static void draw_check(Hlew *h, int x, int y, uint32_t color) {
+    int i;
+    for (i = 0; i < 4; i++) px(h, x + i, y + 3 + i, color);
+    for (i = 0; i < 7; i++) px(h, x + 3 + i, y + 6 - i, color);
+}
+
+static void draw_arrow(Hlew *h, int x, int y, uint32_t color) {
+    int i;
+    for (i = 0; i < 5; i++) vline(h, x + i, y + 2 + i, y + 10 - i, color);
+}
+
+static void menu_popup_at(Hlew *h, Hwnd *w, Menu *m, int depth) {
+    int x, y, pw, ph, c, row;
+    menu_popup_rect(h, w, m, depth, &x, &y, &pw, &ph);
     rect3d(h, x, y, x + pw, y + ph);
     fill(h, x + 2, y + 2, x + pw - 2, y + ph - 2, 0xFFFFFFu);
     row = y + 2;
-    for (i = 0; i < m->top[h->menu_top].count; i++) {
-        const MenuItem *it = &m->item[m->top[h->menu_top].first + i];
+    for (c = m->node[h->menu_open[depth]].first; c >= 0; c = m->node[c].next) {
+        const MenuItem *it = &m->node[c];
+        int hgt = menu_row_h(it);
+        uint32_t col;
+        char l[48], r[48];
         if (!it->text[0]) {
             hline(h, x + 5, x + pw - 6, row + 3, COL_DARK);
-            row += 7;
+            row += hgt;
             continue;
         }
-        if (h->menu_hover == i) {
-            fill(h, x + 2, row, x + pw - 2, row + 17, COL_TITLE_A);
-            amp_text(h, x + 8, row, it->text, COL_TITLE_TX);
-        } else {
-            amp_text(h, x + 8, row, it->text, 0x000000u);
-        }
-        row += 17;
+        if (h->menu_hover == c) fill(h, x + 2, row, x + pw - 2, row + hgt, COL_TITLE_A);
+        col = (it->flags & (MF_GRAYED | MF_DISABLED)) ? COL_DARK :
+              (h->menu_hover == c ? COL_TITLE_TX : 0x000000u);
+        menu_split(it->text, l, r, sizeof(l));
+        if ((it->flags & MF_CHECKED) && !(it->flags & (MF_GRAYED | MF_DISABLED)))
+            draw_check(h, x + 7, row + 4, col);
+        amp_text(h, x + 20, row, l, col);
+        if (r[0]) amp_text(h, x + pw - 8 - amp_len(r), row, r, col);
+        if (it->first >= 0) draw_arrow(h, x + pw - 12, row + 4, col);
+        row += hgt;
     }
 }
 
-static int menu_popup_hit(Hlew *h, Hwnd *w, Menu *m, int x, int y) {
-    int x0, y0, pw, ph, i, row;
-    if (h->menu_top < 0 || h->menu_top >= m->ntop) return -1;
-    menu_popup_geom(h, w, m, &x0, &y0, &pw, &ph);
+static void menu_popup_draw(Hlew *h) {
+    Hwnd *w = ui_find(h, h->menu_hwnd);
+    int d;
+    if (!w || !w->menu_data) return;
+    if (h->menu_top < 0 || h->menu_depth <= 0) return;
+    for (d = 0; d < h->menu_depth; d++) menu_popup_at(h, w, w->menu_data, d);
+}
+
+/* Return the node under the point in popup `depth`, -2 for a separator and -1
+ * when the point is not in that popup. */
+static int menu_popup_hit(Hlew *h, Hwnd *w, Menu *m, int depth, int x, int y) {
+    int x0, y0, pw, ph, c, row;
+    menu_popup_rect(h, w, m, depth, &x0, &y0, &pw, &ph);
     if (x < x0 || x >= x0 + pw || y < y0 || y >= y0 + ph) return -1;
     row = y0 + 2;
-    for (i = 0; i < m->top[h->menu_top].count; i++) {
-        const MenuItem *it = &m->item[m->top[h->menu_top].first + i];
-        int hgt = it->text[0] ? 17 : 7;
-        if (y >= row && y < row + hgt) return it->text[0] ? i : -2;
+    for (c = m->node[h->menu_open[depth]].first; c >= 0; c = m->node[c].next) {
+        int hgt = menu_row_h(&m->node[c]);
+        if (y >= row && y < row + hgt) return m->node[c].text[0] ? c : -2;
         row += hgt;
     }
     return -1;
@@ -451,29 +626,72 @@ static void repaint_all(Hlew *h) {
     ui_compose(h);
 }
 
+void ui_repaint_all(Hlew *h) { repaint_all(h); }
+
 void ui_menu_close(Hlew *h) {
     if (h->menu_top >= 0 || h->menu_hwnd) {
         h->menu_hwnd = 0;
         h->menu_top = -1;
+        h->menu_depth = 0;
         h->menu_hover = -1;
         repaint_all(h);
     }
 }
 
+static int menu_bar_hit(Hlew *h, Hwnd *w, int x, int y) {
+    Menu *m = w->menu_data;
+    int bar_y = w->client.top - MENU_H, c, i = 0;
+    (void)h;
+    if (!m || y < bar_y || y >= bar_y + MENU_H) return -1;
+    for (c = m->node[m->root].first; c >= 0; c = m->node[c].next, i++)
+        if (x >= m->node[c].x && x < m->node[c].x + m->node[c].w) return i;
+    return -1;
+}
+
+/* Open the bar menu `top` of window `w`. */
+static void menu_open_top(Hlew *h, Hwnd *w, int top) {
+    Menu *m = w->menu_data;
+    h->menu_hwnd = w->hwnd;
+    h->menu_top = top;
+    h->menu_depth = 1;
+    h->menu_open[0] = menu_nth(m, m->root, top);
+    h->menu_hover = -1;
+    h->hwnd_active = w->hwnd;
+    ui_compose(h);
+}
+
 /* Opens or selects a menu with a press. Returns 1 when the press belongs to
  * the menu, so the program does not get it. */
 int ui_menu_click(Hlew *h, int x, int y, int buttons) {
-    int i;
+    int i, d;
     if (!(buttons & 1)) return 0;
     if (h->menu_hwnd) {
         Hwnd *w = ui_find(h, h->menu_hwnd);
-        if (w && w->menu_data) {
-            Menu *m = w->menu_data;
-            int idx = menu_popup_hit(h, w, m, x, y);
-            if (idx >= 0) {
-                uint16_t id = m->item[m->top[h->menu_top].first + idx].id;
-                win16_log(h, "menu command %d to %04x", id, w->hwnd);
-                ui_post(h, w->hwnd, 0x0111, id, 0);
+        Menu *m = w ? w->menu_data : NULL;
+        if (w && m) {
+            i = menu_bar_hit(h, w, x, y);
+            if (i >= 0) {
+                menu_open_top(h, w, i);
+                return 1;
+            }
+            for (d = h->menu_depth - 1; d >= 0; d--) {
+                int node = menu_popup_hit(h, w, m, d, x, y);
+                if (node == -2) return 1;       /* separator */
+                if (node < 0) continue;
+                if (m->node[node].first >= 0) { /* open a submenu */
+                    h->menu_open[d + 1] = node;
+                    h->menu_depth = d + 2;
+                    h->menu_hover = -1;
+                    ui_compose(h);
+                    return 1;
+                }
+                if (!(m->node[node].flags & (MF_GRAYED | MF_DISABLED))) {
+                    uint16_t id = m->node[node].id;
+                    win16_log(h, "menu command %d to %04x", id, w->hwnd);
+                    ui_post(h, w->hwnd, 0x0111, id, 0);
+                }
+                ui_menu_close(h);
+                return 1;
             }
         }
         ui_menu_close(h);
@@ -481,20 +699,12 @@ int ui_menu_click(Hlew *h, int x, int y, int buttons) {
     }
     for (i = h->nwin - 1; i >= 0; i--) {
         Hwnd *w = &h->win[i];
-        int bar_y, j;
+        int j;
         if (!w->visible || !w->menu_data) continue;
-        bar_y = w->client.top - MENU_H;
-        if (y < bar_y || y >= bar_y + MENU_H) continue;
-        for (j = 0; j < w->menu_data->ntop; j++) {
-            int tx = w->menu_data->top[j].x;
-            if (x >= tx && x < tx + w->menu_data->top[j].w) {
-                h->menu_hwnd = w->hwnd;
-                h->menu_top = j;
-                h->menu_hover = -1;
-                h->hwnd_active = w->hwnd;
-                ui_compose(h);
-                return 1;
-            }
+        j = menu_bar_hit(h, w, x, y);
+        if (j >= 0) {
+            menu_open_top(h, w, j);
+            return 1;
         }
     }
     return 0;

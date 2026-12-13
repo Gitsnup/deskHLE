@@ -205,6 +205,24 @@ int main(int argc, char **argv) {
                     hlew_run(h, 2000000);
                 }
                 while (*p && *p != ',') p++;
+            } else if (strncmp(p, "menus", 5) == 0) {
+                int mi;
+                for (mi = 0; mi < (int)(sizeof(h->menus) / sizeof(h->menus[0])); mi++) {
+                    Menu *m = &h->menus[mi];
+                    int c;
+                    if (!m->used) continue;
+                    printf("menu %d:\n", mi);
+                    for (c = m->node[m->root].first; c >= 0; c = m->node[c].next) {
+                        int s;
+                        printf("  [%d] '%s'\n", c, m->node[c].text);
+                        for (s = m->node[c].first; s >= 0; s = m->node[s].next) {
+                            printf("    id=%u flags=%04x '%s'%s\n", m->node[s].id,
+                                   m->node[s].flags, m->node[s].text,
+                                   m->node[s].first >= 0 ? " (submenu)" : "");
+                        }
+                    }
+                }
+                while (*p && *p != ',') p++;
             } else if (strncmp(p, "move=", 5) == 0) {
                 int x, y;
                 if (sscanf(p + 5, "%d,%d", &x, &y) == 2) {
