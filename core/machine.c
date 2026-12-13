@@ -1,5 +1,6 @@
 /* DeskHLE - machine: public API, run loop, guest callbacks, API thunks. */
 #include "hlew_int.h"
+#include "macint.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
@@ -159,6 +160,15 @@ Hlew *hlew_open(const uint8_t *image, size_t size) {
     if (!image || size < 0x40) return NULL;
     h = (Hlew *)calloc(1, sizeof(Hlew));
     if (!h) return NULL;
+
+    /* A Mac file starts with a zero byte (MacBinary) or the AppleSingle
+     * magic. Try that first; anything else goes to the NE loader. */
+    if (image[0] == 0 && mac_open(h, image, size)) {
+        h->state = 1;
+        h->trace = getenv("HLEW_TRACE") ? 1 : 0;
+        return h;
+    }
+
     if (!ne_load(h, image, size)) {
         free(h);
         return NULL;
@@ -195,6 +205,7 @@ Hlew *hlew_open(const uint8_t *image, size_t size) {
 void hlew_close(Hlew *h) {
     int i;
     if (!h) return;
+    if (h->mac) mac_close(h);
     for (i = 0; i < 16; i++) {
         if (h->files[i].used) {
             fclose(h->files[i].fp);
@@ -209,6 +220,10 @@ int hlew_run(Hlew *h, int max_steps) {
     int i;
     if (!h) return 2;
     if (h->state == 2) return 2;
+    if (h->mac) {
+        mac_run(h, max_steps);
+        return h->state;
+    }
 
     /* One call is one 16 ms frame. A program that waits in GetMessage is still
      * woken by its timers, which is how a game advances without input. */

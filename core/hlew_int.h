@@ -169,6 +169,9 @@ typedef struct {
 } GlobalBlock;
 
 struct Hlew {
+    /* A Macintosh program keeps its whole machine here; NULL for Windows. */
+    void *mac;
+
     uint8_t ram[RAM_SIZE];
     /* cpu state */
     uint16_t ax, bx, cx, dx, si, di, bp, sp, ip, cs, ds, es, ss;

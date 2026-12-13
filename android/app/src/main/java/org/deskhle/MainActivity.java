@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
 import android.util.TypedValue;
@@ -24,19 +25,34 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
 
-/** Launcher: import Windows 3.1 programs and start one. */
+/** Launcher: import Windows 3.1 or Macintosh programs and start one. */
 public class MainActivity extends Activity {
 
     private static final int REQ_EXE = 1;
     private static final int REQ_ZIP = 2;
+    private static final int REQ_MAC = 3;
+
+    private static final String STATE_PLATFORM = "platform";
+
+    private int platform = Programs.PLATFORM_WIN;
 
     private LinearLayout list;
+    private TextView intro;
+    private TextView caption;
     private TextView empty;
+    private Button tabWin;
+    private Button tabMac;
+    private Button importExe;
+    private Button importZip;
+    private Button importMac;
     private int pad;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            platform = savedInstanceState.getInt(STATE_PLATFORM, Programs.PLATFORM_WIN);
+        }
         pad = Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 14,
                 getResources().getDisplayMetrics()));
 
@@ -51,8 +67,21 @@ public class MainActivity extends Activity {
         title.setPadding(pad, pad, pad, 0);
         root.addView(title);
 
-        TextView intro = new TextView(this);
-        intro.setText("Windows 3.1 programs. Import a single .EXE, or a .ZIP and pick which program to run.");
+        /* The platform switch: the list and the import buttons belong to the
+         * platform it shows. */
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        tabs.setPadding(pad, pad * 2 / 3, pad, 0);
+
+        tabWin = platformTab("Windows", Programs.PLATFORM_WIN);
+        tabMac = platformTab("Macintosh", Programs.PLATFORM_MAC);
+        tabs.addView(tabWin, weight());
+        LinearLayout.LayoutParams macTabParams = weight();
+        macTabParams.leftMargin = pad / 2;
+        tabs.addView(tabMac, macTabParams);
+        root.addView(tabs);
+
+        intro = new TextView(this);
         intro.setTextColor(0xFF9FB3C8);
         intro.setTextSize(15);
         intro.setPadding(pad, pad / 3, pad, pad);
@@ -62,13 +91,13 @@ public class MainActivity extends Activity {
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         buttons.setPadding(pad, 0, pad, pad);
 
-        Button importExe = new Button(this);
+        importExe = new Button(this);
         importExe.setText("Import EXE");
         importExe.setTextSize(16);
         importExe.setOnClickListener(v -> pick(REQ_EXE));
         buttons.addView(importExe, weight());
 
-        Button importZip = new Button(this);
+        importZip = new Button(this);
         importZip.setText("Import ZIP");
         importZip.setTextSize(16);
         importZip.setOnClickListener(v -> pick(REQ_ZIP));
@@ -76,17 +105,21 @@ public class MainActivity extends Activity {
         zipParams.leftMargin = pad / 2;
         buttons.addView(importZip, zipParams);
 
+        importMac = new Button(this);
+        importMac.setText("Import Mac app");
+        importMac.setTextSize(16);
+        importMac.setOnClickListener(v -> pick(REQ_MAC));
+        buttons.addView(importMac, weight());
+
         root.addView(buttons);
 
-        TextView caption = new TextView(this);
-        caption.setText("PROGRAMS");
+        caption = new TextView(this);
         caption.setTextColor(0xFF7F8C99);
         caption.setTextSize(12);
         caption.setPadding(pad, 0, pad, pad / 3);
         root.addView(caption);
 
         empty = new TextView(this);
-        empty.setText("Nothing imported yet.");
         empty.setTextColor(0xFF7F8C99);
         empty.setTextSize(15);
         empty.setPadding(pad, pad, pad, pad);
@@ -101,11 +134,51 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         setContentView(root);
-        empty.setVisibility(View.GONE);
+        applyPlatform();
     }
 
     private LinearLayout.LayoutParams weight() {
         return new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+    }
+
+    /** One button of the platform switch. */
+    private Button platformTab(String text, int which) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(15);
+        b.setTextColor(0xFFF2F2F2);
+        b.setAllCaps(false);
+        b.setOnClickListener(v -> {
+            if (platform == which) return;
+            platform = which;
+            applyPlatform();
+        });
+        return b;
+    }
+
+    /** Shows the texts, the import buttons and the list of the chosen platform. */
+    private void applyPlatform() {
+        boolean mac = platform == Programs.PLATFORM_MAC;
+        tabWin.setTypeface(mac ? Typeface.DEFAULT : Typeface.DEFAULT_BOLD);
+        tabMac.setTypeface(mac ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        tabWin.setBackgroundColor(mac ? 0xFF1D2127 : 0xFF2A3038);
+        tabMac.setBackgroundColor(mac ? 0xFF2A3038 : 0xFF1D2127);
+
+        intro.setText(mac
+                ? "Classic Macintosh programs. Import a MacBinary (.bin) application."
+                : "Windows 3.1 programs. Import a single .EXE, or a .ZIP and pick which program to run.");
+        caption.setText("PROGRAMS");
+        empty.setText(mac ? "No Macintosh program imported yet." : "No Windows program imported yet.");
+        importExe.setVisibility(mac ? View.GONE : View.VISIBLE);
+        importZip.setVisibility(mac ? View.GONE : View.VISIBLE);
+        importMac.setVisibility(mac ? View.VISIBLE : View.GONE);
+        refresh();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt(STATE_PLATFORM, platform);
     }
 
     @Override
@@ -116,7 +189,7 @@ public class MainActivity extends Activity {
 
     private void refresh() {
         list.removeAllViews();
-        List<Programs.Entry> entries = Programs.list(this);
+        List<Programs.Entry> entries = Programs.list(this, platform);
         empty.setVisibility(entries.isEmpty() ? View.VISIBLE : View.GONE);
         for (Programs.Entry e : entries) list.addView(row(e));
     }
@@ -131,7 +204,8 @@ public class MainActivity extends Activity {
 
         int iconSize = Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 32,
                 getResources().getDisplayMetrics()));
-        Bitmap icon = ExecutableIcon.load(this, e, iconSize);
+        /* Only a Windows executable has an NE icon to read. */
+        Bitmap icon = e.platform == Programs.PLATFORM_MAC ? null : ExecutableIcon.load(this, e, iconSize);
         if (icon != null) {
             ImageView picture = new ImageView(this);
             picture.setImageBitmap(icon);
@@ -151,7 +225,8 @@ public class MainActivity extends Activity {
         column.addView(name);
 
         TextView info = new TextView(this);
-        info.setText(String.format(Locale.US, "%s  •  %d files kept", e.exe, e.fileCount()));
+        info.setText(String.format(Locale.US, "%s  •  %d files kept%s", e.exe, e.fileCount(),
+                e.platform == Programs.PLATFORM_MAC ? "  •  Macintosh" : ""));
         info.setTextColor(0xFF8FA3B8);
         info.setTextSize(13);
         column.addView(info);
@@ -287,6 +362,7 @@ public class MainActivity extends Activity {
         toast("importing " + name + "...");
         if (requestCode == REQ_EXE) importExe(uri, name);
         else if (requestCode == REQ_ZIP) importZip(uri, name);
+        else if (requestCode == REQ_MAC) importMac(uri, name);
     }
 
     private void importExe(Uri uri, String name) {
@@ -304,6 +380,23 @@ public class MainActivity extends Activity {
                 refresh();
             });
         }, "deskhle-import").start();
+    }
+
+    private void importMac(Uri uri, String name) {
+        new Thread(() -> {
+            String message;
+            try {
+                Programs.Entry e = Programs.importMac(this, uri, name);
+                message = e.title() + " imported";
+            } catch (Exception ex) {
+                message = "import failed: " + ex.getMessage();
+            }
+            final String text = message;
+            runOnUiThread(() -> {
+                toast(text);
+                refresh();
+            });
+        }, "deskhle-import-mac").start();
     }
 
     private void importZip(Uri uri, String name) {

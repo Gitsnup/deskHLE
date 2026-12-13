@@ -30,6 +30,10 @@ final class Programs {
      * The lines below it keep the options of the program. */
     static final String MANIFEST = "hlew.txt";
 
+    /* The two program families of the store. */
+    static final int PLATFORM_WIN = 0;
+    static final int PLATFORM_MAC = 1;
+
     /* Screen size choices. AUTO is the old behaviour: fit in portrait and
      * a little zoom in landscape. */
     static final int SCREEN_AUTO = 0;
@@ -39,6 +43,7 @@ final class Programs {
     static final class Entry {
         final File dir;
         final String exe;   /* path inside the folder, '/' separated */
+        int platform = PLATFORM_WIN;    /* Windows 3.x or classic Macintosh */
         boolean keypad = true;          /* show the on-screen key pad */
         int screen = SCREEN_AUTO;       /* how big to draw the screen */
 
@@ -90,7 +95,13 @@ final class Programs {
         return n;
     }
 
+    /** Every program of every platform. */
     static List<Entry> list(Context c) {
+        return list(c, -1);
+    }
+
+    /** The programs of one platform; a negative platform asks for all. */
+    static List<Entry> list(Context c, int platform) {
         List<Entry> out = new ArrayList<>();
         File[] dirs = root(c).listFiles();
         if (dirs == null) return out;
@@ -101,7 +112,9 @@ final class Programs {
         for (File d : dirs) {
             if (!d.isDirectory()) continue;
             Entry e = read(d);
-            if (e != null) out.add(e);
+            if (e == null) continue;
+            if (platform >= 0 && e.platform != platform) continue;
+            out.add(e);
         }
         return out;
     }
@@ -132,6 +145,13 @@ final class Programs {
                             e.screen = Integer.parseInt(value);
                         } catch (NumberFormatException ignored) {
                         }
+                    } else if (key.equals("platform")) {
+                        /* A missing line means Windows, so old imports keep working. */
+                        try {
+                            e.platform = Integer.parseInt(value) == PLATFORM_MAC
+                                    ? PLATFORM_MAC : PLATFORM_WIN;
+                        } catch (NumberFormatException ignored) {
+                        }
                     }
                 }
             }
@@ -142,9 +162,10 @@ final class Programs {
         return e;
     }
 
-    /** Writes the executable name and the options of the program. */
+    /** Writes the executable name, the platform and the options of the program. */
     static void save(Entry e) throws IOException {
-        String text = e.exe + "\nkeypad=" + (e.keypad ? "1" : "0") + "\nscreen=" + e.screen + "\n";
+        String text = e.exe + "\nkeypad=" + (e.keypad ? "1" : "0") + "\nscreen=" + e.screen
+                + "\nplatform=" + e.platform + "\n";
         try (OutputStream out = new FileOutputStream(new File(e.dir, MANIFEST))) {
             out.write(text.getBytes("UTF-8"));
         }
@@ -197,6 +218,43 @@ final class Programs {
         return head.length >= 2 && head[0] == 'M' && head[1] == 'Z';
     }
 
+    private static boolean hasExtension(String name) {
+        int slash = name.lastIndexOf('/');
+        int dot = name.lastIndexOf('.');
+        return dot > slash + 1 && dot < name.length() - 1;
+    }
+
+    private static int readUpTo(InputStream in, byte[] head) throws IOException {
+        int n = 0;
+        while (n < head.length) {
+            int r = in.read(head, n, head.length - n);
+            if (r <= 0) break;
+            n += r;
+        }
+        return n;
+    }
+
+    /**
+     * True when the first bytes look like a classic Mac program in a
+     * single-file wrapper: MacBinary (header starts with a zero version byte
+     * and a file name length), AppleSingle (00 05 16 00) or AppleDouble
+     * (00 05 16 07).
+     */
+    static boolean isMacProgram(byte[] head) {
+        if (head == null || head.length < 5) return false;
+        if (head[0] == 0x00 && head[1] == 0x05 && head[2] == 0x16
+                && (head[3] == 0x00 || head[3] == 0x07)) {
+            return true;
+        }
+        /* MacBinary I/II/III: byte 0 is zero, byte 1 is the version (0..3)
+         * and byte 2 is the length of the file name (1..63). */
+        if (head[0] == 0x00 && head[1] >= 0 && head[1] <= 3
+                && head[2] >= 1 && head[2] <= 63) {
+            return true;
+        }
+        return false;
+    }
+
     /** Imports one executable file. Throws when the file is not a Windows program. */
     static Entry importExe(Context c, Uri uri, String name) throws IOException {
         File dir = newDir(c);
@@ -205,12 +263,7 @@ final class Programs {
         try (InputStream in = c.getContentResolver().openInputStream(uri)) {
             if (in == null) throw new IOException("cannot open the file");
             BufferedInputStream bin = new BufferedInputStream(in);
-            int n = 0;
-            while (n < 2) {
-                int r = bin.read(head, n, 2 - n);
-                if (r <= 0) break;
-                n += r;
-            }
+            int n = readUpTo(bin, head);
             if (!hasMzHeader(head)) {
                 deleteFolder(dir);
                 throw new IOException("not a Windows executable (no MZ header)");
@@ -225,6 +278,36 @@ final class Programs {
         }
         setExe(dir, exe);
         return new Entry(dir, exe);
+    }
+
+    /**
+     * Imports one classic Macintosh program. The file is kept unchanged,
+     * MacBinary header and all, because the C core reads the forks itself.
+     */
+    static Entry importMac(Context c, Uri uri, String name) throws IOException {
+        File dir = newDir(c);
+        String file = hasExtension(name) ? name : name + ".bin";
+        byte[] head = new byte[5];
+        try (InputStream in = c.getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("cannot open the file");
+            BufferedInputStream bin = new BufferedInputStream(in);
+            int n = readUpTo(bin, head);
+            if (!isMacProgram(head)) {
+                deleteFolder(dir);
+                throw new IOException("not a Macintosh program (no MacBinary header)");
+            }
+            try (OutputStream out = new FileOutputStream(new File(dir, file))) {
+                out.write(head, 0, n);
+                copy(bin, out);
+            }
+        } catch (IOException e) {
+            deleteFolder(dir);
+            throw e;
+        }
+        Entry e = new Entry(dir, file);
+        e.platform = PLATFORM_MAC;
+        save(e);
+        return e;
     }
 
     /**
